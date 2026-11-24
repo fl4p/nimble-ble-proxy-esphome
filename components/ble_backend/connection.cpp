@@ -4,6 +4,7 @@
 #include "ble_backend.h"
 #include "proxy_config.h"
 #include "scanner.h"
+#include "slot_limit.h"
 
 #include "NimBLEDevice.h"
 #include "esp_bt.h"  // esp_ble_tx_power_get[_enhanced] for /links
@@ -68,6 +69,7 @@ struct Slot {
 
 std::array<Slot, proxy::MAX_CONNECTIONS> g_slots;
 SemaphoreHandle_t g_mutex = nullptr;
+std::atomic<uint8_t> g_link_limit{proxy::DEFAULT_LINK_LIMIT};
 FreeChangeCallback g_free_cb = nullptr;
 
 // Written on the host task, read by httpd (disc_stats()).
@@ -166,7 +168,19 @@ bool slot_available_locked(const Slot &s) {
 bool slot_available_locked(const Slot &s) { return s.state == State::Free; }
 #endif
 
+uint8_t used_locked() {
+  uint8_t n = 0;
+  for (const auto &s : g_slots) {
+    if (!slot_available_locked(s)) ++n;
+  }
+  return n;
+}
+
 Slot *alloc_locked() {
+  if (!proxy::slot_limit::admits(used_locked(),
+                                 g_link_limit.load(std::memory_order_relaxed))) {
+    return nullptr;
+  }
   for (auto &s : g_slots) {
     if (slot_available_locked(s)) {
 #ifdef CONFIG_NBP_SMP
@@ -986,18 +1000,33 @@ void release_owner(OwnerId owner) {
   for (uint8_t i = 0; i < n; ++i) run_teardown(clients[i], actions[i]);
 }
 
-uint8_t free_slots() {
-  if (g_mutex == nullptr) return proxy::MAX_CONNECTIONS;
-  uint8_t n = 0;
+uint8_t used_slots() {
+  if (g_mutex == nullptr) return 0;
   xSemaphoreTake(g_mutex, portMAX_DELAY);
-  for (auto &s : g_slots) {
-    // Same predicate alloc_locked() uses — a slot still pinned by a
-    // bonding job would otherwise be advertised to HA as free and then
-    // refused on the connect that follows.
-    if (slot_available_locked(s)) ++n;
-  }
+  // Same predicate alloc_locked() uses — a slot still pinned by a
+  // bonding job would otherwise be advertised to HA as free and then
+  // refused on the connect that follows.
+  const uint8_t n = used_locked();
   xSemaphoreGive(g_mutex);
   return n;
+}
+
+uint8_t free_slots() {
+  return proxy::slot_limit::free_count(used_slots(), link_limit());
+}
+
+uint8_t link_limit() { return g_link_limit.load(std::memory_order_relaxed); }
+
+uint8_t set_link_limit(uint8_t n) {
+  const uint8_t v = proxy::slot_limit::clamp(n, proxy::MAX_CONNECTIONS);
+  if (g_link_limit.exchange(v, std::memory_order_relaxed) != v) {
+    ESP_LOGI(TAG, "link limit -> %u of %u (in use %u)",
+             static_cast<unsigned>(v),
+             static_cast<unsigned>(proxy::MAX_CONNECTIONS),
+             static_cast<unsigned>(used_slots()));
+    if (g_mutex != nullptr) notify_free_change();
+  }
+  return v;
 }
 
 DiscStats disc_stats() {

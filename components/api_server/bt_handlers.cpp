@@ -199,7 +199,9 @@ void send_connection_state(uint32_t client_id, uint64_t address,
 
 void build_free_msg(proxyapi_BluetoothConnectionsFreeResponse *m) {
   *m = proxyapi_BluetoothConnectionsFreeResponse_init_zero;
-  m->limit = proxy::MAX_CONNECTIONS;
+  // The runtime limit; in use may exceed it right after it was lowered
+  // (free is then 0 and allocated[] lists every live link).
+  m->limit = ble_backend::connection::link_limit();
   m->free = ble_backend::connection::free_slots();
   // in_use_addresses writes up to MAX_CONNECTIONS entries into the nanopb
   // `allocated` array, whose size is fixed by max_count in api_subset.options.

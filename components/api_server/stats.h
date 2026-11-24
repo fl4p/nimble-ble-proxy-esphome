@@ -129,6 +129,15 @@ const char *handle_wifips_set(const char *query);
 // stamp wifi_config_t.sta.listen_interval before esp_wifi_start.
 void apply_wifi_ps_from_nvs();
 
+// Runtime slot limits. GET /slots: {"api":{"limit","max","default","used"},
+// "ble":{...}|null,"live":true}. POST takes api=N and/or ble=N (1..max),
+// validates both before writing either, persists to NVS and applies at
+// once (lowering never drops a holder; new ones are refused until use is
+// under the limit). apply_slot_limits_from_nvs() before api_server::start.
+size_t build_slots_json(char *buf, size_t cap);
+const char *handle_slots_set(const char *query);
+void apply_slot_limits_from_nvs();
+
 // Hostname (mDNS / WiFi netif / NimBLE GAP name / aioesphomeapi
 // DeviceInfo). Persisted in NVS as a UTF-8 string under key "hostname";
 // applied at boot via apply_hostname_from_nvs() — runtime POST writes

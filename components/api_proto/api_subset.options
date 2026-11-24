@@ -26,8 +26,10 @@ proxyapi.BluetoothLERawAdvertisement.data                       max_size:62
 proxyapi.BluetoothLERawAdvertisementsResponse.advertisements    max_count:16
 
 # ---- bluetooth connection slots ----
-# Must match proxy::MAX_CONNECTIONS in include/proxy_config.h
-proxyapi.BluetoothConnectionsFreeResponse.allocated   max_count:2
+# Capacity for proxy::MAX_CONNECTIONS (Kconfig NBP_BLE_MAX_LINKS, range
+# 1..8; static_assert in bt_handlers.cpp). 8 covers every build: 6 B per
+# extra entry on a stack message.
+proxyapi.BluetoothConnectionsFreeResponse.allocated   max_count:8
 
 # ---- GATT discovery ----
 # 128-bit UUID split into 2x uint64; short_uuid covers the 16/32-bit cases.

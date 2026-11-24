@@ -199,6 +199,7 @@ void start() {
   cfg.max_uri_handlers = 44;
   cfg.max_uri_handlers += 2;  // /ota GET+POST (ota_verify)
   cfg.max_uri_handlers += 1;  // GET /update (signature status)
+  cfg.max_uri_handlers += 2;  // /slots GET+POST
 #if CONFIG_NBP_MODBUS_BRIDGE
   cfg.max_uri_handlers += 2;  // /modbus GET+POST
 #endif

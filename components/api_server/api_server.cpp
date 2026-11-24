@@ -5,6 +5,7 @@
 #include "frame_codec.h"
 #include "handshake.h"
 #include "proxy_config.h"
+#include "slot_limit.h"
 #include "stable_session.h"
 
 #include "esp_heap_caps.h"
@@ -265,6 +266,7 @@ std::atomic<uint32_t> g_tx_sends{0};     // sendmsg calls that moved bytes
 std::atomic<uint32_t> g_tx_bytes{0};     // bytes moved into lwIP
 std::atomic<uint32_t> g_enq_us_max{0};   // longest send_* that did not wait
 std::atomic<uint32_t> g_refused{0};
+std::atomic<uint8_t> g_client_limit{proxy::DEFAULT_API_CLIENT_LIMIT};
 std::atomic<uint32_t> g_next_client_id{1};
 SemaphoreHandle_t g_clients_mutex = nullptr;
 std::atomic<uint8_t> g_active_count{0};
@@ -960,6 +962,14 @@ void sender_task(void *) {
 uint32_t register_client(int fd, uint32_t peer_ip) {
   uint32_t id = 0;
   xSemaphoreTake(g_clients_mutex, portMAX_DELAY);
+  uint8_t used = 0;
+  for (const auto &s : g_clients) {
+    if (s.fd >= 0) ++used;
+  }
+  if (!proxy::slot_limit::admits(used, g_client_limit.load(std::memory_order_relaxed))) {
+    xSemaphoreGive(g_clients_mutex);
+    return 0;
+  }
   for (auto &s : g_clients) {
     if (s.fd < 0) {
       const size_t i = &s - g_clients.data();
@@ -1256,7 +1266,8 @@ void listener_task(void *) {
       // buffers. aioesphomeapi sees "connection reset" and retries later.
       const uint32_t n = g_refused.fetch_add(1, std::memory_order_relaxed) + 1;
       ESP_LOGW(TAG, "no client slot (max_clients=%u); refusing fd=%d "
-               "(refused %lu since boot)", proxy::MAX_API_CLIENTS, client_fd,
+               "(refused %lu since boot)",
+               g_client_limit.load(std::memory_order_relaxed), client_fd,
                static_cast<unsigned long>(n));
       set_abortive_close(client_fd);
       ::close(client_fd);
@@ -1279,6 +1290,21 @@ void listener_task(void *) {
 }
 
 }  // namespace
+
+uint8_t client_count() { return g_active_count.load(std::memory_order_acquire); }
+
+uint8_t client_limit() { return g_client_limit.load(std::memory_order_relaxed); }
+
+uint8_t set_client_limit(uint8_t n) {
+  const uint8_t v = proxy::slot_limit::clamp(n, proxy::MAX_API_CLIENTS);
+  if (g_client_limit.exchange(v, std::memory_order_relaxed) != v) {
+    ESP_LOGI(TAG, "client limit -> %u of %u (connected %u)",
+             static_cast<unsigned>(v),
+             static_cast<unsigned>(proxy::MAX_API_CLIENTS),
+             static_cast<unsigned>(g_active_count.load(std::memory_order_acquire)));
+  }
+  return v;
+}
 
 bool has_active_client() {
   return g_active_count.load(std::memory_order_acquire) > 0;

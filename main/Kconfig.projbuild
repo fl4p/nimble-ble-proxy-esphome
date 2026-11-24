@@ -140,6 +140,19 @@ config NBP_API_MAX_CLIENTS
         heap at worst. ESPHome's default is 4; 2 covers Home Assistant
         plus one more (batmon-ha, or a CLI / browser WebSocket client).
 
+        This is the compiled maximum (it sizes static tables and the TX
+        rings). The number actually served is a runtime limit, 1..this,
+        set with POST /slots?api=N (NVS) or the dashboard; its default is
+        NBP_API_CLIENTS_DEFAULT.
+
+config NBP_API_CLIENTS_DEFAULT
+    int "API: default runtime client limit (until set via /slots)"
+    depends on NBP_WIFI
+    range 1 NBP_API_MAX_CLIENTS
+    default NBP_API_MAX_CLIENTS
+    help
+        Clients served at once when NVS holds no /slots override.
+
 config NBP_API_CLIENT_TXQ_CAP
     int "API: per-client cap on heap held by unsent/unacked data (bytes)"
     depends on NBP_WIFI
@@ -516,6 +529,28 @@ config NBP_BLE
         least one of NBP_WIFI / NBP_BLE on.
 
 if NBP_BLE
+
+config NBP_BLE_MAX_LINKS
+    int "BLE: proxy link slots (compiled maximum)"
+    range 1 8
+    default 2
+    help
+        GATT client links the BluetoothProxy offers Home Assistant at most.
+        Sizes the slot table and the nanopb allocated[] list; must not
+        exceed BT_NIMBLE_MAX_CONNECTIONS (static_assert), and should stay
+        below it by one when the clone or a ble_httpd/Improv peripheral
+        link must coexist with full proxy use, since NimBLE's limit
+        covers every role. BT_CTRL_BLE_MAX_ACT must cover NimBLE's
+        connections + scan + advertising. The number offered is a runtime
+        limit, 1..this, set with POST /slots?ble=N (NVS) or the
+        dashboard; its default is NBP_BLE_LINKS_DEFAULT.
+
+config NBP_BLE_LINKS_DEFAULT
+    int "BLE: default runtime link limit (until set via /slots)"
+    range 1 NBP_BLE_MAX_LINKS
+    default NBP_BLE_MAX_LINKS
+    help
+        Links offered to API clients when NVS holds no /slots override.
 
 config NBP_BLE_HTTPD
     bool "BLE-side HTTP transport (GATT request/response service)"

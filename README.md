@@ -18,7 +18,7 @@ Specifically it is or can be:
 * BLE scanner: decodes BTHome enconded advertisement packages and looks up vendor detaisls
 * SoftAP NAT router with port-mappings
 * Many energy saving knobs to explore the power saving capabilities of an esp32/s3 chip
-* Up to 4 API client connections (stock esphome proxy firmware supports only 1)
+* Several API client connections at once, limit set at runtime (stock esphome proxy firmware supports only 1)
 * Boilerplate for any coex WiFi/Bluetooth projects with web-interface
 
 ## Why
@@ -62,8 +62,12 @@ client accepts the device as a Bluetooth proxy:
   `PAIRING` drops out at `0x37` when built without `CONFIG_NBP_SMP`).
 - **mDNS** — announces `_esphomelib._tcp` with the TXT records HA's discovery
   flow expects (`platform=ESP32`, `network=wifi`, `mac=…`, `version=…`, etc.).
-- **9 concurrent BLE connections**, up to 4 concurrent API clients (e.g. HA
-  plus a CLI smoke test at the same time).
+- **Concurrent BLE links and API clients**: 2 and 2 on the no-PSRAM base
+  build, up to 4 and 4 with `sdkconfig.defaults.psram` (default 3 and 3).
+  The limits in use are set live in the dashboard (Settings, "slots") or
+  with `POST /slots?api=N&ble=N`, 1..the compiled maximum
+  ([`docs/web-ui.md`](docs/web-ui.md)). Lowering one keeps current clients
+  and links.
 - **HTTP OTA** on port 80 — `POST /update` (header `X-NBP-Confirm: yes`)
   writes the inactive OTA slot via `esp_ota_*` and reboots into it.
 - **Optional clone mode** (`CONFIG_NBP_CLONE`) — mirror one BLE peripheral
@@ -155,7 +159,7 @@ components/
 ├── api_proto/             nanopb-generated bindings for the api.proto subset
 ├── api_server/            plaintext frame codec, handshake, BT request handlers,
 │                          dashboard endpoints (stats / log / level / txpower /
-│                          cpufreq / scan / hostname / wifips / advitvl / trace
+│                          cpufreq / scan / hostname / wifips / slots / advitvl / trace
 │                          / reboot / devices / bond), embedded web/index.html
 ├── ble_backend/           NimBLE wrappers — scanner, connection slots, GATT
 │                          discovery, adv interval state, SMP passkey holder,

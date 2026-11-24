@@ -80,23 +80,30 @@ inline constexpr uint32_t BT_PROXY_FEATURE_FLAGS =
     (1u << 4) | (1u << 5);
 
 // BLE proxy tuning.
-// Trimmed 9->4->2 to relieve internal-DRAM pressure on this no-PSRAM S3 (see
-// the rationale in sdkconfig.defaults and CLAUDE.md). This is the BT-proxy
-// slot count advertised to HA (bt_handlers.cpp ->
-// BluetoothConnectionsFreeResponse.limit), so HA will only ever open up to 2
-// BLE links (e.g. batmon-ha's BMS link plus one HA device). Keep in sync with
-// CONFIG_BT_NIMBLE_MAX_CONNECTIONS in sdkconfig.defaults AND
-// proxyapi.BluetoothConnectionsFreeResponse.allocated max_count in
-// components/api_proto/api_subset.options.
+// Compiled maximum of GATT client link slots (Kconfig NBP_BLE_MAX_LINKS):
+// sizes connection::g_slots and the nanopb allocated[] list. HA is offered
+// a runtime limit, 1..MAX_CONNECTIONS (connection::link_limit(), POST
+// /slots?ble=N), in BluetoothConnectionsFreeResponse.limit. Base builds
+// stay at 2 (no-PSRAM S3: internal DRAM, see sdkconfig.defaults and
+// CLAUDE.md); the PSRAM fragment raises it. Keep in sync with
+// CONFIG_BT_NIMBLE_MAX_CONNECTIONS (sdkconfig.defaults*), checked below,
+// and the allocated[] max_count in components/api_proto/api_subset.options
+// (static_assert in bt_handlers.cpp).
 //
 // NimBLE's limit covers every role, so the clone (one upstream link plus one
-// per local central) and a ble_httpd dashboard session take from the same 2.
-// Each proxy slot also keeps its NimBLEClient once created, and NimBLE-cpp's
-// client table holds only CONFIG_BT_NIMBLE_MAX_CONNECTIONS of them: after HA
-// has used both slots, the clone's createClient() fails until a reboot (it
-// retries with backoff). A clone build that must coexist with proxy links
-// needs BT_NIMBLE_MAX_CONNECTIONS raised above MAX_CONNECTIONS.
+// per local central) and a ble_httpd dashboard session take from the same
+// pool. Each proxy slot also keeps its NimBLEClient once created, and
+// NimBLE-cpp's client table holds only CONFIG_BT_NIMBLE_MAX_CONNECTIONS of
+// them: after HA has used every slot, the clone's createClient() fails until
+// a reboot (it retries with backoff). A clone build that must coexist with
+// proxy links needs BT_NIMBLE_MAX_CONNECTIONS raised above MAX_CONNECTIONS.
+#ifdef CONFIG_NBP_BLE_MAX_LINKS
+inline constexpr uint8_t MAX_CONNECTIONS = CONFIG_NBP_BLE_MAX_LINKS;
+inline constexpr uint8_t DEFAULT_LINK_LIMIT = CONFIG_NBP_BLE_LINKS_DEFAULT;
+#else
 inline constexpr uint8_t MAX_CONNECTIONS = 2;
+inline constexpr uint8_t DEFAULT_LINK_LIMIT = 2;
+#endif
 #ifdef CONFIG_BT_NIMBLE_MAX_CONNECTIONS
 // We advertise MAX_CONNECTIONS slots to HA and size connection::g_slots by it,
 // so it must never exceed what NimBLE is actually built to handle. (Guarded
@@ -128,10 +135,14 @@ inline constexpr size_t MAX_MESSAGE_SIZE = 2048;
 // one more). A further client is accepted and reset at once. Each slot costs
 // an 8 KiB task stack, a socket, a static NBP_API_CLIENT_TX_RING and up to
 // NBP_API_CLIENT_TXQ_CAP of lwIP send queue.
+// This is the compiled maximum; the number served is a runtime limit,
+// 1..MAX_API_CLIENTS (api_server::client_limit(), POST /slots?api=N).
 #ifdef CONFIG_NBP_API_MAX_CLIENTS
 inline constexpr uint8_t MAX_API_CLIENTS = CONFIG_NBP_API_MAX_CLIENTS;
+inline constexpr uint8_t DEFAULT_API_CLIENT_LIMIT = CONFIG_NBP_API_CLIENTS_DEFAULT;
 #else
 inline constexpr uint8_t MAX_API_CLIENTS = 2;
+inline constexpr uint8_t DEFAULT_API_CLIENT_LIMIT = 2;
 #endif
 
 // Heap one client's TCP send queue may hold before api_tx stops moving its

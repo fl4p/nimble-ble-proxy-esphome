@@ -40,6 +40,7 @@
 #include "oom_guard.h"
 #include "proxy_config.h"
 #include "scanner.h"
+#include "slot_limit.h"
 
 #if CONFIG_NBP_LIVENESS_WDT
 #include "liveness_wdt.h"
@@ -1030,7 +1031,8 @@ esp_err_t stats_get(httpd_req_t *req) {
   // client, the modbus bridge ~150, the env sensors ~100, the switch ~35: ~1.98 KB with two
   // clients on a NAT build and long uptime. Static: httpd runs one handler at a time, and that much
   // is too much for its task stack.
-  static char buf[2304];
+  // 2560: four API clients on a PSRAM build plus the slot fields.
+  static char buf[2560];
   size_t n = build_stats_json(buf, sizeof(buf));
   httpd_resp_set_type(req, "application/json");
   return httpd_resp_send(req, buf, n);
@@ -1072,7 +1074,8 @@ size_t build_links_json(char *buf, size_t cap) {
     int w = std::snprintf(buf + off, cap - off, fmt, args...);
     if (w > 0) off += static_cast<size_t>(w);
   };
-  put("{\"slots\":%u,\"ble_off\":%s,\"links\":[",
+  put("{\"slots\":%u,\"slots_max\":%u,\"ble_off\":%s,\"links\":[",
+      static_cast<unsigned>(ble_backend::connection::link_limit()),
       static_cast<unsigned>(proxy::MAX_CONNECTIONS),
       ble_backend::powered_off() ? "true" : "false");
   for (uint8_t i = 0; i < n; ++i) {
@@ -1132,8 +1135,7 @@ size_t build_links_json(char *buf, size_t cap) {
 esp_err_t links_get(httpd_req_t *req) {
   // ~300 B per link at most. On the httpd stack (8 KiB), not static:
   // this device is DRAM-bound and the buffer is only needed per request.
-  static_assert(proxy::MAX_CONNECTIONS <= 3, "grow the /links buffer");
-  char buf[1024];
+  char buf[96 + 320 * proxy::MAX_CONNECTIONS];
   size_t n = build_links_json(buf, sizeof(buf));
   if (n == 0) {
     return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
@@ -1235,8 +1237,7 @@ size_t build_stats_json(char *buf, size_t bufsz) {
   // GATT pool) isn't compiled, so these read as zero — the dashboard
   // chart just shows flat BLE lines.
 #if CONFIG_NBP_BLE
-  unsigned in_use = proxy::MAX_CONNECTIONS -
-                    ble_backend::connection::free_slots();
+  unsigned in_use = ble_backend::connection::used_slots();
   unsigned long adverts = ble_backend::scanner::adv_count();
   unsigned long notify_rx = ble_backend::notify_rx_total();
   unsigned long notify_unknown = ble_backend::notify_unknown_total();
@@ -1463,13 +1464,19 @@ size_t build_stats_json(char *buf, size_t bufsz) {
     const api_server::TxqStats t = api_server::txq_stats();
     int m = std::snprintf(
         buf + n, cap - n,
-        ",\"api_clients\":%u,\"api_max_clients\":%u,\"api_refused\":%lu,"
+        ",\"api_clients\":%u,\"api_max_clients\":%u,\"api_clients_max\":%u,"
+        "\"ble_slots\":%u,\"ble_slots_max\":%u,\"api_refused\":%lu,"
         "\"api_txq_cap\":%lu,\"api_txq_max\":%lu,\"api_txq_drops\":%lu,"
         "\"api_notify_drops\":%lu,\"api_txq_reaps\":%lu,\"api_txq_busy\":%s,"
         "\"api_ring_size\":%lu,\"api_ring_reaps\":%lu,\"api_tx_frames\":%lu,"
         "\"api_tx_sends\":%lu,\"api_enq_us_max\":%lu,\"api_tx_stack_free\":%lu,"
         "\"api_tx_mss\":%u,\"api_txq\":[",
-        t.n_clients, proxy::MAX_API_CLIENTS,
+        t.n_clients, api_server::client_limit(), proxy::MAX_API_CLIENTS,
+#if CONFIG_NBP_BLE
+        ble_backend::connection::link_limit(), proxy::MAX_CONNECTIONS,
+#else
+        0u, 0u,
+#endif
         static_cast<unsigned long>(t.refused),
         static_cast<unsigned long>(t.cap), static_cast<unsigned long>(t.max_all),
         static_cast<unsigned long>(t.drops),
@@ -1950,6 +1957,122 @@ const char *handle_wifips_set(const char *query) {
   ESP_LOGI(TAG, "wifi li -> %d (persisted; listen_interval applies on reboot)",
            li);
   return nullptr;
+}
+
+// Runtime slot limits (API clients, BLE proxy links), NVS u8 "api_lim" /
+// "ble_lim", clamped to 1..compiled max on load. Both apply at once:
+// raising admits the next client/connect; lowering keeps every current
+// holder and refuses new ones until use falls under the limit.
+constexpr const char *NVS_API_LIMIT_KEY = "api_lim";
+constexpr const char *NVS_BLE_LIMIT_KEY = "ble_lim";
+
+static esp_err_t nvs_write_u8(const char *key, uint8_t v) {
+  nvs_handle_t h;
+  esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+  if (err != ESP_OK) return err;
+  err = nvs_set_u8(h, key, v);
+  if (err == ESP_OK) err = nvs_commit(h);
+  nvs_close(h);
+  return err;
+}
+
+size_t build_slots_json(char *buf, size_t cap) {
+  int n = std::snprintf(
+      buf, cap,
+      "{\"api\":{\"limit\":%u,\"max\":%u,\"default\":%u,\"used\":%u},",
+      api_server::client_limit(), proxy::MAX_API_CLIENTS,
+      proxy::DEFAULT_API_CLIENT_LIMIT, api_server::client_count());
+#if CONFIG_NBP_BLE
+  if (n > 0 && static_cast<size_t>(n) < cap) {
+    n += std::snprintf(
+        buf + n, cap - n,
+        "\"ble\":{\"limit\":%u,\"max\":%u,\"default\":%u,\"used\":%u},",
+        ble_backend::connection::link_limit(), proxy::MAX_CONNECTIONS,
+        proxy::DEFAULT_LINK_LIMIT, ble_backend::connection::used_slots());
+  }
+#else
+  if (n > 0 && static_cast<size_t>(n) < cap) {
+    n += std::snprintf(buf + n, cap - n, "\"ble\":null,");
+  }
+#endif
+  if (n > 0 && static_cast<size_t>(n) < cap) {
+    n += std::snprintf(buf + n, cap - n, "\"live\":true}");
+  }
+  if (n < 0) return 0;
+  return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : 0;
+}
+
+const char *handle_slots_set(const char *query) {
+  char val[8];
+  uint8_t api = 0, ble = 0;
+  bool have_api = false, have_ble = false;
+  if (httpd_query_key_value(query, "api", val, sizeof(val)) == ESP_OK) {
+    if (proxy::slot_limit::parse(val, proxy::MAX_API_CLIENTS, &api) != nullptr) {
+      return "api out of range (1..max)";
+    }
+    have_api = true;
+  }
+  if (httpd_query_key_value(query, "ble", val, sizeof(val)) == ESP_OK) {
+#if CONFIG_NBP_BLE
+    if (proxy::slot_limit::parse(val, proxy::MAX_CONNECTIONS, &ble) != nullptr) {
+      return "ble out of range (1..max)";
+    }
+    have_ble = true;
+#else
+    return "no BLE in this build";
+#endif
+  }
+  if (!have_api && !have_ble) return "missing api= or ble=";
+  if (have_api) {
+    if (nvs_write_u8(NVS_API_LIMIT_KEY, api) != ESP_OK) return "nvs write failed";
+    api_server::set_client_limit(api);
+  }
+#if CONFIG_NBP_BLE
+  if (have_ble) {
+    if (nvs_write_u8(NVS_BLE_LIMIT_KEY, ble) != ESP_OK) return "nvs write failed";
+    ble_backend::connection::set_link_limit(ble);
+  }
+#endif
+  (void)ble;
+  return nullptr;
+}
+
+void apply_slot_limits_from_nvs() {
+  nvs_handle_t h;
+  if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
+  uint8_t v = 0;
+  if (nvs_get_u8(h, NVS_API_LIMIT_KEY, &v) == ESP_OK) {
+    v = api_server::set_client_limit(v);
+    ESP_LOGI(TAG, "API client limit %u of %u (NVS)", v, proxy::MAX_API_CLIENTS);
+  }
+#if CONFIG_NBP_BLE
+  if (nvs_get_u8(h, NVS_BLE_LIMIT_KEY, &v) == ESP_OK) {
+    v = ble_backend::connection::set_link_limit(v);
+    ESP_LOGI(TAG, "BLE link limit %u of %u (NVS)", v, proxy::MAX_CONNECTIONS);
+  }
+#endif
+  nvs_close(h);
+}
+
+static esp_err_t slots_get(httpd_req_t *req) {
+  char buf[192];
+  size_t n = build_slots_json(buf, sizeof(buf));
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, buf, n);
+}
+
+static esp_err_t slots_post(httpd_req_t *req) {
+  if (!nbp_http::confirmed(req)) return nbp_http::send_unconfirmed(req);
+  char query[32];
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing query");
+  }
+  const char *err = handle_slots_set(query);
+  if (err) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, err);
+  char buf[192];
+  size_t n = build_slots_json(buf, sizeof(buf));
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, buf, n);
 }
 
 #ifdef CONFIG_NBP_SMP
@@ -2683,6 +2806,16 @@ void register_endpoints(httpd_handle_t srv) {
                           .user_ctx = nullptr};
   httpd_register_uri_handler(srv, &wifips_g);
   httpd_register_uri_handler(srv, &wifips_p);
+  httpd_uri_t slots_g = {.uri = "/slots",
+                         .method = HTTP_GET,
+                         .handler = &slots_get,
+                         .user_ctx = nullptr};
+  httpd_uri_t slots_p = {.uri = "/slots",
+                         .method = HTTP_POST,
+                         .handler = &slots_post,
+                         .user_ctx = nullptr};
+  httpd_register_uri_handler(srv, &slots_g);
+  httpd_register_uri_handler(srv, &slots_p);
   httpd_uri_t hostname_g = {.uri = "/hostname",
                             .method = HTTP_GET,
                             .handler = &hostname_get,

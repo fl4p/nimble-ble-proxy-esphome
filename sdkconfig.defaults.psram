@@ -38,6 +38,26 @@ CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_DEFAULT=y
 # from SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY). Nothing here wants one; a PSRAM
 # stack must never run while the cache is off (flash writes), so keep it off.
 CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=n
-# PSRAM units have the heap for a third API client: Home Assistant, the
-# telemetry relay and an ad-hoc console (fugu_console --ble-proxy) at once.
-CONFIG_NBP_API_MAX_CLIENTS=3
+# Slots. PSRAM units serve more API clients and BLE links than the no-PSRAM
+# base (2/2): compiled maxima 4/4, runtime defaults 3/3, changeable 1..4 live
+# from the dashboard or POST /slots (NVS). 3 API clients = Home Assistant,
+# the telemetry relay and an ad-hoc console (fugu_console --ble-proxy).
+# Internal-RAM cost: an API client ~9.3 KiB while connected (8 KiB stack,
+# QEMU) plus its static 4 KiB TX ring per compiled slot; a BLE link its
+# NimBLEClient and attribute cache (small objects, internal). The NimBLE host
+# pools (mbufs, ACL) are > 2 KiB blocks and land in PSRAM; the controller's
+# per-activity memory is internal. .231 before: 78 KB internal free, min 40 KB.
+CONFIG_NBP_API_MAX_CLIENTS=4
+CONFIG_NBP_API_CLIENTS_DEFAULT=3
+CONFIG_NBP_BLE_MAX_LINKS=4
+CONFIG_NBP_BLE_LINKS_DEFAULT=3
+# NimBLE's limit covers every role: 4 proxy links + 1 for the clone upstream
+# or a ble_httpd / Improv peripheral session (proxy_config.h).
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=5
+# Controller activities = 5 connections + scan + advertising.
+CONFIG_BT_CTRL_BLE_MAX_ACT=7
+# ~3 ACL buffers per link + 2 spare, as in the base file (8 for 2 links).
+CONFIG_BT_NIMBLE_ACL_BUF_COUNT=14
+# One GATT procedure in flight per link (discovery, read, write) plus the
+# clone; the default 4 would refuse the fifth with BLE_HS_ENOMEM.
+CONFIG_BT_NIMBLE_GATT_MAX_PROCS=8

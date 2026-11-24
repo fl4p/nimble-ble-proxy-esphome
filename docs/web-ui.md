@@ -68,7 +68,7 @@ over the difference.
 
 **Every state-changing `POST` over HTTP needs a confirm header**, else
 400. `/level`, `/txpower`, `/cpufreq`, `/scan`, `/advitvl`, `/wifips`,
-`/hostname`, `/passkey`, `/liveness`, `/trace`, `/reboot`, `/clone` and
+`/slots`, `/hostname`, `/passkey`, `/liveness`, `/trace`, `/reboot`, `/clone` and
 the OTA `/update` need `X-NBP-Confirm: yes` (`include/http_confirm.h`);
 `/nat` and `/portmap` need `X-Nat-Confirm: yes`, `/bond` needs
 `X-Bond-Confirm: yes` and `/crash`, `/crash-test` need `X-Crash-Confirm:
@@ -197,8 +197,12 @@ Cumulative counters and instantaneous state. Always available.
 - `adverts` — `ble_backend::scanner::adv_count()`. Incremented at the top
   of every `onResult`, before the forwarding gate, so it reflects radio
   activity regardless of whether HA is subscribed.
-- `connections` — `MAX_CONNECTIONS - free_slots()` from the connection
-  pool.
+- `connections` — proxy link slots in use (`connection::used_slots()`)
+  plus clone centrals.
+- `api_clients` / `api_max_clients` / `api_clients_max` — API clients
+  connected, the runtime limit and the compiled maximum; `ble_slots` /
+  `ble_slots_max` — the BLE link limit and its compiled maximum (see
+  `/slots`).
 - `heap` — `esp_get_free_heap_size()` (bytes). The chart label says "heap"
   but the value is free bytes.
 - `notify_rx`, `last_notify_handle` — diagnostic counters from
@@ -319,9 +323,13 @@ peripherals). The ESPHome native API has no message for this: upstream
 `BluetoothDeviceConnectionResponse` carries only `connected`/`mtu`/`error`,
 and `BluetoothSetConnectionParamsRequest` (145) cannot read values back.
 
+`slots` is the runtime link limit, `slots_max` the compiled maximum (see
+`/slots`).
+
 ```json
 {
   "slots": 2,
+  "slots_max": 2,
   "ble_off": false,
   "links": [
     {
@@ -535,6 +543,42 @@ fully take effect; the dashboard pulses the reboot button blue and
 re-labels it "reboot to apply PS" as an apply hint.
 
 GET returns `{"li":N}`. Dashboard exposes 0 (off), 1, 3, 5, 10.
+
+### `GET /slots` &nbsp;·&nbsp; `POST /slots?api=<n>&ble=<n>`
+
+Runtime limits for concurrent API clients (`:6053`) and BLE proxy links,
+each 1..its compiled maximum (`NBP_API_MAX_CLIENTS`, `NBP_BLE_MAX_LINKS`;
+2/2 on the base build, 4/4 with `sdkconfig.defaults.psram`). Defaults
+come from `NBP_API_CLIENTS_DEFAULT` / `NBP_BLE_LINKS_DEFAULT` (base 2/2,
+PSRAM 3/3). Also on the BLE transport.
+
+```json
+{"api":{"limit":3,"max":4,"default":3,"used":2},
+ "ble":{"limit":3,"max":4,"default":3,"used":1},"live":true}
+```
+
+`ble` is `null` in a build without BLE. POST takes either key or both;
+both are validated before either is written (400 `api out of range
+(1..max)` and the like, nothing changed). Persisted to NVS namespace
+`stats`, keys `api_lim` / `ble_lim` (u8), applied at boot before the API
+listener starts; a stored value above a later build's maximum is clamped.
+The response is the new GET body.
+
+Changes apply live, no reboot:
+
+- **Raising** admits the next client / connect at once. For BLE links the
+  new limit and free count go out at once as a
+  `BluetoothConnectionsFreeResponse` to subscribed API clients (HA reads
+  `limit` from every one).
+- **Lowering below current use drops nobody.** Connected API clients and
+  open BLE links stay; a further API client is accepted and reset (`no
+  client slot`), and `free` reads 0 (connects answer "no free slot") until
+  use falls under the new limit. `used` may therefore exceed `limit`
+  for a while; the dashboard says so.
+
+The compiled maximum sizes static tables (client TX rings, slot table,
+nanopb `allocated[]`) and NimBLE's connection pool, so it can only change
+with a new image.
 
 ### `GET /hostname` &nbsp;·&nbsp; `POST /hostname?val=<name>`
 

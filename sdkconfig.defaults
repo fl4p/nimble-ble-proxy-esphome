@@ -42,10 +42,12 @@ CONFIG_BT_NIMBLE_DYNAMIC_SERVICE=y
 # ran out of heap (OOM abort in GetServices, heap_min 244 B). The limit
 # covers every role: with NBP_CLONE=y the clone upstream and each local
 # central take a slot too, so clone + proxy links need this raised (see
-# proxy_config.h). MUST stay in sync with proxy::MAX_CONNECTIONS
-# (include/proxy_config.h) and BluetoothConnectionsFreeResponse.allocated
-# max_count (components/api_proto/api_subset.options). NIMBLE_MAX_CONNECTIONS
-# (nimble-cpp) is a non-prompt symbol that auto-tracks this one.
+# proxy_config.h). Must be >= CONFIG_NBP_BLE_MAX_LINKS (proxy::MAX_CONNECTIONS,
+# static_assert; Kconfig default 2), whose runtime limit POST /slots sets,
+# and the allocated[] max_count (components/api_proto/api_subset.options)
+# must cover that. sdkconfig.defaults.psram raises all of these.
+# NIMBLE_MAX_CONNECTIONS (nimble-cpp) is a non-prompt symbol that
+# auto-tracks this one.
 CONFIG_BT_NIMBLE_MAX_CONNECTIONS=2
 # NimBLE host at INFO; flip to LOG_LEVEL_DEBUG to recompile with LOGD
 # calls when investigating wire-level issues — but it costs ~40 KB BSS

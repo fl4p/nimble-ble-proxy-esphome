@@ -43,11 +43,13 @@
   42→55 KB steady, SA-Query loop gone, port-forwards work). 2026-11: further
   to 2 links (batmon-ha's BMS + one HA link), `MAX_ACT 4`, `ACL_BUF_COUNT 8`
   (see "Heap budget" below). The connection
-  count is coupled across **three** files — keep them in sync:
-  `BT_NIMBLE_MAX_CONNECTIONS` (`sdkconfig.defaults`), `proxy::MAX_CONNECTIONS`
-  (`include/proxy_config.h`, the slot count advertised to HA), and the nanopb
-  `BluetoothConnectionsFreeResponse.allocated` cap
-  (`components/api_proto/api_subset.options`). Diagnose live with
+  count is coupled — keep in sync: `BT_NIMBLE_MAX_CONNECTIONS` (>=
+  `NBP_BLE_MAX_LINKS`, +1 for the clone / a peripheral session),
+  `BT_CTRL_BLE_MAX_ACT` (connections + scan + adv), `ACL_BUF_COUNT`, and
+  Kconfig `NBP_BLE_MAX_LINKS` (= `proxy::MAX_CONNECTIONS`, compiled slot
+  table; static_asserts against NimBLE and the nanopb
+  `BluetoothConnectionsFreeResponse.allocated` max_count 8). The count HA
+  is offered is a runtime limit, see "Slot limits" below. Diagnose live with
   `GET /stats.json` (`heap`) + `GET /log` (grep `SA Query` / `xTaskCreate`).
 
 - **Coex arbitration: bias to WiFi while the SoftAP is up.** The single radio's
@@ -1090,9 +1092,10 @@
   `api_ring_size`, `api_tx_frames`/`api_tx_sends` (frames per send),
   `api_enq_us_max` (longest send call that did not wait), `api_refused`.
   `api_txq_busy` is always false now.
-- **`NBP_API_MAX_CLIENTS` (2)**: each client is ~9.3 KiB at rest (8 KiB task
-  stack, TCB, socket; QEMU). A further client is accepted and reset at once
-  (`no client slot … refusing`).
+- **`NBP_API_MAX_CLIENTS` (2; PSRAM 4)**: each client is ~9.3 KiB at rest
+  (8 KiB task stack, TCB, socket; QEMU) plus a static 4 KiB TX ring per
+  compiled slot. A client over the runtime limit (`/slots`) is accepted and
+  reset at once (`no client slot … refusing`).
 - **GetServices sends one service per response** (`api_subset.options`
   services `max_count:1`): the encode ctx is 2936 B instead of 23 376 B. The
   23 KiB contiguous block was exactly the allocation that failed in the field
@@ -1212,6 +1215,37 @@
   PSRAM data: `esp_flash_write` bounces non-DRAM source buffers, and nothing
   of ours touches heap memory from an ISR (oom_guard's IRAM hook writes
   `DRAM_ATTR` words only).
+
+## Slot limits (runtime, `GET/POST /slots`, 2026-11-24)
+
+- **Two levels.** Compiled maxima size static tables: `NBP_API_MAX_CLIENTS`
+  (client table, TX rings) and `NBP_BLE_MAX_LINKS` (slot table, NimBLE
+  pool via the coupled sdkconfig values above). Runtime limits 1..max live
+  in `api_server::client_limit()` and `connection::link_limit()`, NVS
+  `stats/api_lim` + `stats/ble_lim` (u8, clamped on load), applied by
+  `apply_slot_limits_from_nvs()` before `api_server::start()`. Defaults
+  `NBP_API_CLIENTS_DEFAULT` / `NBP_BLE_LINKS_DEFAULT` (= max unless set).
+  Base build 2/2 max, 2/2 default; `sdkconfig.defaults.psram` 4/4 max, 3/3
+  default, NimBLE 5 connections, `MAX_ACT` 7, ACL 14, `GATT_MAX_PROCS` 8.
+- **Live.** `register_client` refuses at `used >= limit`; `alloc_locked`
+  the same for links (used = not `slot_available_locked`, so a
+  bond-pinned slot counts). Lowering never drops a client or link;
+  `free_slots()` reports 0 until use is under the limit. `set_link_limit`
+  broadcasts a ConnectionsFree (new `limit`) to subscribed clients.
+- **Helpers** `include/slot_limit.h` (clamp, free count, admit, parse),
+  host test `components/api_server/host_test/test_slot_limit.cpp`. QEMU
+  heap self-test steps `api_limit_live` (limit 1 with 2 connected: both
+  kept, extra refused; limit 3 admits a third when max >= 3) and
+  `ble_limit` (clamp, free count; no BLE in QEMU, so `alloc_locked` is not
+  exercised there). Known-bad (admit check removed): `refuse_extra` and
+  `api_limit_live` FAIL. Run it with 4/4 too: extra defaults file with the
+  PSRAM fragment's slot lines, own build dir (`build-qemu-heap-slots4`).
+  `stall_isolation` failed once in 3 runs there on `longest send call`
+  (14 ms vs a 10 ms bound; 5-6 ms in the other runs): QEMU timing, the send
+  path is unchanged.
+- **Dashboard:** Settings, group "slots": two dropdowns 1..max with "x of n
+  in use", polled every 3 s while the tab is open; hidden on firmware
+  without `/slots`. Also on the BLE transport (`ble_httpd`).
 
 ## RS485 <-> TCP bridge (`NBP_MODBUS_BRIDGE`, `components/modbus_bridge`)
 

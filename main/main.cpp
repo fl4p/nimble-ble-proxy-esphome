@@ -328,6 +328,8 @@ extern "C" void app_main() {
   // before BLE init once asserted on a null mutex (crash 2026-11-12T1519).
   // connection.cpp is null-safe as well; this closes the window for the
   // other BLE singletons.
+  // Runtime API/BLE slot limits before the listener and the first connect.
+  api_server::stats::apply_slot_limits_from_nvs();
   api_server::stats::register_endpoints(ota::handle());
   api_server::start();
   // Criterion for an unverified OTA image (ota_verify.h). Wired only now:

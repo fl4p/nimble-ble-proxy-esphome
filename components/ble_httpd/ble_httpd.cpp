@@ -201,6 +201,14 @@ size_t dispatch(const char *method, char *path, char *out, size_t cap) {
                               api_server::stats::handle_advitvl_set(query));
   }
 
+  if (is_get && std::strcmp(path, "/slots") == 0) {
+    return api_server::stats::build_slots_json(out, cap);
+  }
+  if (is_post && std::strcmp(path, "/slots") == 0) {
+    return render_ok_or_error(out, cap,
+                              api_server::stats::handle_slots_set(query));
+  }
+
   if (is_get && std::strcmp(path, "/wifips") == 0) {
     return api_server::stats::build_wifips_json(out, cap);
   }

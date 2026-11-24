@@ -41,6 +41,15 @@ bool send_async(uint16_t msg_type, EncodeFn encode, void *ctx);
 // the client.
 bool send_to(uint32_t client_id, uint16_t msg_type, EncodeFn encode, void *ctx);
 
+// Runtime client limit, 1..proxy::MAX_API_CLIENTS. set_client_limit
+// clamps and applies to the next accept; lowering it never closes a
+// connected client, further ones are refused until fewer are connected.
+// Returns the value in effect.
+uint8_t client_limit();
+uint8_t set_client_limit(uint8_t n);
+// Clients connected now.
+uint8_t client_count();
+
 // True while a client is connected. Cheap, lock-free check for
 // callbacks to bail out early before doing real work.
 bool has_active_client();

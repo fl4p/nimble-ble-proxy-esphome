@@ -348,8 +348,7 @@ void supervisor_task(void *) {
     const bool clone = call_or(g_hooks.clone_active, false);
     const bool api = call_or(g_hooks.api_client_connected, true);
     const bool wifi = call_or(g_hooks.wifi_connected, false);
-    const bool gatt_links =
-        connection::free_slots() < proxy::MAX_CONNECTIONS;
+    const bool gatt_links = connection::used_slots() > 0;
 
     // Central scan (the dominant draw): needed by anyone consuming
     // advertisements or holding/​seeking a GATT link.

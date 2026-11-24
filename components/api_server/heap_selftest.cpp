@@ -280,7 +280,8 @@ void step_boot_race() {
   ble_backend::connection::disconnect_unowned();
   const bool cf = ble_backend::connection::client_for(1, 1) == nullptr;
   const bool has_conn0 = std::strstr(buf, "\"connections\":0") != nullptr;
-  result("boot_race", n > 0 && has_conn0 && freeslots == proxy::MAX_CONNECTIONS &&
+  result("boot_race", n > 0 && has_conn0 &&
+                          freeslots == ble_backend::connection::link_limit() &&
                           in_use == 0 && cf,
          "stats.json %u B, connections:0 %s, free_slots %u, in_use %u",
          static_cast<unsigned>(n), has_conn0 ? "yes" : "no", freeslots, in_use);
@@ -290,6 +291,9 @@ void step_boot_race() {
 int g_fd_a = -1;
 
 void step_clients_and_refuse() {
+  // The steps below are written for two clients; a PSRAM build compiles
+  // more and serves a runtime limit (default) that may differ.
+  api_server::set_client_limit(2);
   const size_t f0 = free_now();
   g_fd_a = connect_loopback();
   const uint8_t c1 = wait_clients(1, 2000);
@@ -319,13 +323,72 @@ void step_clients_and_refuse() {
   vTaskDelay(pdMS_TO_TICKS(100));
   const api_server::TxqStats t = api_server::txq_stats();
   result("refuse_extra",
-         proxy::MAX_API_CLIENTS != 2 ||
+         proxy::MAX_API_CLIENTS < 2 ||
              (r <= 0 && ms < 2500 && t.n_clients == 2 && t.refused == r0 + 1),
          "max_clients %u; 3rd client recv=%d errno=%d after %lld ms; clients "
          "%u; refused %lu",
          proxy::MAX_API_CLIENTS, static_cast<int>(r), r < 0 ? e : 0,
          static_cast<long long>(ms), t.n_clients,
          static_cast<unsigned long>(t.refused));
+}
+
+// Runtime limits: lowering the API limit under use keeps both clients and
+// refuses a new one; raising it admits one again. BLE limit clamps and
+// sets the free count. Ends with the API limit back at 2.
+bool extra_refused() {
+  const uint32_t r0 = api_server::txq_stats().refused;
+  const int fd = connect_loopback();
+  set_rcv_timeout(fd, 3000);
+  uint8_t b = 0;
+  const ssize_t r = fd >= 0 ? ::recv(fd, &b, 1, 0) : -1;
+  if (fd >= 0) ::close(fd);
+  vTaskDelay(pdMS_TO_TICKS(100));
+  return r <= 0 && api_server::txq_stats().refused == r0 + 1;
+}
+
+void step_slot_limits() {
+  const uint8_t l1 = api_server::set_client_limit(1);
+  vTaskDelay(pdMS_TO_TICKS(500));
+  const uint8_t kept = api_server::txq_stats().n_clients;
+  const bool refused_low = extra_refused();
+  const uint8_t kept2 = api_server::txq_stats().n_clients;
+  bool admitted = true;
+  const char *admit_s = "n/a (max < 3)";
+  if (proxy::MAX_API_CLIENTS >= 3) {
+    api_server::set_client_limit(3);
+    const int fd = connect_loopback();
+    const uint8_t c3 = wait_clients(3, 2000);
+    admitted = fd >= 0 && c3 == 3;
+    admit_s = admitted ? "yes" : "no";
+    if (fd >= 0) ::close(fd);
+    wait_clients(2, 3000);
+  }
+  api_server::set_client_limit(2);
+  const uint8_t c0 = api_server::set_client_limit(0);
+  const uint8_t cmax = api_server::set_client_limit(255);
+  api_server::set_client_limit(2);
+  result("api_limit_live",
+         l1 == 1 && kept == 2 && refused_low && kept2 == 2 && admitted &&
+             c0 == 1 && cmax == proxy::MAX_API_CLIENTS &&
+             api_server::client_limit() == 2,
+         "limit 1 with 2 connected: kept %u, extra refused %s, still %u; "
+         "limit 3 admits: %s; clamp 0->%u 255->%u",
+         kept, refused_low ? "yes" : "no", kept2, admit_s,
+         c0, cmax);
+
+  namespace conn = ble_backend::connection;
+  const uint8_t b1 = conn::set_link_limit(0);
+  const uint8_t f1 = conn::free_slots();
+  const uint8_t bm = conn::set_link_limit(255);
+  const uint8_t fm = conn::free_slots();
+  conn::set_link_limit(proxy::DEFAULT_LINK_LIMIT);
+  const uint8_t fd = conn::free_slots();
+  result("ble_limit",
+         b1 == 1 && f1 == 1 && bm == proxy::MAX_CONNECTIONS &&
+             fm == proxy::MAX_CONNECTIONS && fd == proxy::DEFAULT_LINK_LIMIT &&
+             conn::used_slots() == 0,
+         "clamp 0->%u free %u; 255->%u free %u; default %u free %u", b1, f1,
+         bm, fm, proxy::DEFAULT_LINK_LIMIT, fd);
 }
 
 // Phase: A stops ACKing; adverts broadcast (lossy) + notifies to B.
@@ -1381,6 +1444,7 @@ void run() {
 
   step_clients_and_refuse();
   measure("free_two_clients", static_cast<long>(free_now()));
+  step_slot_limits();
   step_stall_lossy();
   step_stall_strict();
   step_stall_isolation();

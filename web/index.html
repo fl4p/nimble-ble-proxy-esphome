@@ -113,6 +113,7 @@ code{color:#bbb}
 .tgroup .tline{flex-basis:100%;display:flex;flex-wrap:wrap;align-items:center;
   gap:.3em 1em;padding-left:calc(3.2em * .78 + 1em)}
 .tgroup .caveat{color:#fca5a5;font-size:.78em}
+.tgroup .note{color:#94a3b8;font-size:.78em}
 .tgroup .glabel{color:#3b82f6;font-size:.78em;text-transform:uppercase;
   letter-spacing:.08em;min-width:3.2em;font-weight:600}
 #controls label,#tunables label{color:#aaa;
@@ -385,6 +386,23 @@ table#portmaps button.del:hover{background:#3b0a0a}
       </select></label>
       <label class=ble-only><input type=checkbox id=act> active scan</label>
       </div>
+    </div>
+
+    <!-- Runtime slot limits, 1..compiled max (GET/POST /slots, NVS). Live:
+         raising admits the next client/connect at once; lowering keeps the
+         connected clients and open links and refuses new ones until use
+         drops under the limit. Hidden on firmware without /slots. -->
+    <div class="tgroup hidden" id=slotsgrp>
+      <span class=glabel>slots</span>
+      <div class=tline>
+        <label title="aioesphomeapi clients on :6053 served at once (Home Assistant, batmon, consoles)">API clients: <select id=slapi></select></label>
+        <small class=note id=slapiuse></small>
+      </div>
+      <div class="tline ble-only">
+        <label title="BLE links the proxy offers its API clients (BluetoothConnectionsFree limit)">BLE links: <select id=slble></select></label>
+        <small class=note id=slbleuse></small>
+      </div>
+      <small class=note>applies live, no reboot; lowering keeps current clients and links</small>
     </div>
 
     <div class=tgroup>
@@ -962,6 +980,48 @@ async function saveSwitchCfg() {
   if (!q.length) return;
   await postSwitch(q.join('&'));
 }
+// ---- slot limits ----
+let g_slotsCap = null;  // false: firmware without /slots
+function renderSlots(j) {
+  for (const [k, selId, useId] of [['api', 'slapi', 'slapiuse'], ['ble', 'slble', 'slbleuse']]) {
+    const v = j[k];
+    const sel = document.getElementById(selId);
+    if (!v) { sel.closest('.tline').classList.add('hidden'); continue; }
+    if (sel.options.length !== v.max) {
+      sel.innerHTML = '';
+      for (let i = 1; i <= v.max; i++) {
+        const o = document.createElement('option');
+        o.value = String(i);
+        o.textContent = i === v.default ? `${i} (default)` : String(i);
+        sel.appendChild(o);
+      }
+    }
+    if (document.activeElement !== sel) sel.value = String(v.limit);
+    document.getElementById(useId).textContent =
+      `${v.used} of ${v.limit} in use` + (v.used > v.limit ? ' (over: no new until below)' : '') +
+      ` · max ${v.max}`;
+  }
+  document.getElementById('slotsgrp').classList.remove('hidden');
+}
+async function loadSlots() {
+  if (g_slotsCap === false || g_tab !== 'settings') return;
+  try {
+    renderSlots(await apiJson('GET /slots'));
+    g_slotsCap = true;
+  } catch (e) {
+    if (g_slotsCap === null && /404|not found/i.test(String(e.message || e))) g_slotsCap = false;
+  }
+}
+async function postSlots(key, val) {
+  try {
+    await apiJson(`POST /slots?${key}=${val}`);
+  } catch (err) {
+    alert('slots: ' + (err.message || err));
+  }
+  g_slotsCap = null;
+  loadSlots();
+}
+
 async function loadSwitch() {
   if (g_swCap !== true || g_tab !== 'switches') return;
   try { renderSwitch(await apiJson('GET /switch')); } catch (e) { /* next tick */ }
@@ -1064,6 +1124,7 @@ function onTabShown(tab) {
   if (tab === 'ble') { loadBond().then(tickDevices); }
   if (tab === 'switches') loadSwitch();
   if (tab === 'nat') loadNat();
+  if (tab === 'settings') loadSlots();
 }
 document.getElementById('tabs').addEventListener('click', e => {
   const b = e.target.closest('button[data-tab]');
@@ -1682,6 +1743,8 @@ async function startPolling() {
   g_pollTimers.push(setInterval(tickWifiHist, 15000)); tickWifiHist();
   // Switch output; a no-op until applyCaps() saw sw_on.
   g_pollTimers.push(setInterval(loadSwitch, 3000)); loadSwitch();
+  // Slot use; a no-op outside the Settings tab.
+  g_pollTimers.push(setInterval(loadSlots, 3000)); loadSlots();
 }
 function stopPolling() {
   g_pollGen++;
@@ -1791,6 +1854,8 @@ function wireControls() {
       rb.textContent = 'reboot to apply PS';
     }).catch(err => alert(err));
   };
+  document.getElementById('slapi').onchange = e => postSlots('api', e.target.value);
+  document.getElementById('slble').onchange = e => postSlots('ble', e.target.value);
   document.getElementById('duty').onchange = e => {
     const [w, i] = e.target.value.split(',');
     apiText(`POST /scan?window=${w}&interval=${i}`).catch(err => alert(err));

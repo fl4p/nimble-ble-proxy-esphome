@@ -66,8 +66,17 @@ DisconnectStatus disconnect(uint64_t address, OwnerId owner);
 // when that API client goes away while others stay connected.
 void release_owner(OwnerId owner);
 
-// How many slots are currently unallocated.
+// Slots offered to a new connect: link_limit() minus those in use, 0 when
+// use is at or over the limit.
 uint8_t free_slots();
+// Slots in use (allocated, or pinned by a bonding job).
+uint8_t used_slots();
+// Runtime link limit, 1..proxy::MAX_CONNECTIONS. set_link_limit clamps,
+// applies at once and announces the new limit/free count to subscribed
+// API clients. Lowering it never drops a link: new connects are refused
+// until use falls under the limit. Returns the value in effect.
+uint8_t link_limit();
+uint8_t set_link_limit(uint8_t n);
 
 // Link losses since boot, by HCI reason (onDisconnect's reason is
 // BLE_HS_ERR_HCI_BASE 0x200 + the HCI code), for /stats.json. Counts every
