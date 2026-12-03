@@ -144,12 +144,24 @@ constexpr size_t MAX_NOTIFY_FRAME =
     frame_codec::MAX_HEADER_LEN + proxyapi_BluetoothGATTNotifyDataResponse_size;
 constexpr size_t MAX_ADV_FRAME = frame_codec::MAX_HEADER_LEN +
                                  proxyapi_BluetoothLERawAdvertisementsResponse_size;
+// ConnectionsFree carries at most MAX_CONNECTIONS allocated[] entries
+// (build_free_msg), not the nanopb capacity (8, for every build). An entry is
+// 11 B in the generator's bound, 10 B packed plus 2 B tag/length once.
+constexpr size_t CONN_FREE_CAP =
+    std::extent_v<decltype(proxyapi_BluetoothConnectionsFreeResponse::allocated)>;
+constexpr size_t CONN_FREE_FIXED =
+    proxyapi_BluetoothConnectionsFreeResponse_size - CONN_FREE_CAP * 11;
+static_assert(CONN_FREE_FIXED == 12,
+              "ConnectionsFree layout changed: recheck CONN_FREE_SIZE");
+constexpr size_t CONN_FREE_SIZE =
+    CONN_FREE_FIXED + std::max<size_t>(proxy::MAX_CONNECTIONS * 11,
+                                       2 + proxy::MAX_CONNECTIONS * 10);
 // Largest frame that must not be lost and comes from outside the client's
 // own connection task (so it cannot wait): connection state, ConnectionsFree,
 // GATT error, pairing / unpairing / clear-cache replies.
 constexpr size_t MAX_CTRL_FRAME =
     frame_codec::MAX_HEADER_LEN +
-    std::max({proxyapi_BluetoothConnectionsFreeResponse_size,
+    std::max<size_t>({CONN_FREE_SIZE,
               proxyapi_BluetoothDeviceConnectionResponse_size,
               proxyapi_BluetoothGATTErrorResponse_size,
               proxyapi_BluetoothDevicePairingResponse_size,

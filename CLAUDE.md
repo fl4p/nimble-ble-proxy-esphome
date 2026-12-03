@@ -838,7 +838,8 @@
   `MSG_DONTWAIT` `sendmsg()`, many frames per call, gated by the heap cap
   below. Ring admission has four levels: advert batches up to half the
   ring (dropped beyond); GATT notifications up to `RING - RING_CTRL_RESERVE`
-  (160 B, four max-size control frames), **dropped beyond, client kept**
+  (four max-size control frames, ConnectionsFree counted with
+  `MAX_CONNECTIONS` entries, not the nanopb capacity of 8: 160 B at 2 links), **dropped beyond, client kept**
   (`api_notify_drops`, see "API send path on the C3"); frames from the
   client's **own** connection task (handshake, GetServices, GATT replies) up
   to the notify limit minus `RING_RESERVE` (two max-size notifies, 1076 B)
