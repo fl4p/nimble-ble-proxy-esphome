@@ -6,6 +6,7 @@
 
 #include "mdnsr_core.h"
 
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -729,11 +730,124 @@ static void test_filter() {
   }
 }
 
+// ── JSON writer ────────────────────────────────────────────────────────
+
+static bool string_sink(void *ctx, const char *d, size_t l) {
+  static_cast<std::string *>(ctx)->append(d, l);
+  return true;
+}
+
+static void test_json() {
+  {
+    // The /mdns?query= header that came out as `"result \o{` on the device
+    // (a 27-byte printf result in a 24-byte scratch buffer).
+    std::string got;
+    JsonOut o(&string_sink, &got);
+    o.str("{\"service\":");
+    o.jstr("_home-assistant", 15);
+    o.str(",\"proto\":");
+    o.jstr("_tcp", 4);
+    o.str(",\"ms\":");
+    o.num(3000);
+    o.str(",\"took_ms\":");
+    o.num(3075);
+    o.str(",\"results\":[");
+    o.str("]}");
+    o.flush();
+    check("query header exact",
+          got == "{\"service\":\"_home-assistant\",\"proto\":\"_tcp\",\"ms\":3000,"
+                 "\"took_ms\":3075,\"results\":[]}");
+  }
+  {
+    // Literals longer than any scratch buffer and than the chunk buffer.
+    std::string lit(600, 'x');
+    for (size_t i = 0; i < lit.size(); i += 10) lit[i] = '0' + (i / 10) % 10;
+    std::string got;
+    JsonOut o(&string_sink, &got);
+    o.str(",\"took_ms\":");
+    o.str(lit.c_str());
+    o.flush();
+    check("long literals intact", got == ",\"took_ms\":" + lit);
+  }
+  {
+    std::string got;
+    JsonOut o(&string_sink, &got);
+    o.num(0);
+    o.put(",", 1);
+    o.num(4294967295ul);
+    o.put(",", 1);
+    o.num(ULONG_MAX);
+    o.flush();
+    check("num 0, UINT32_MAX, ULONG_MAX",
+          got == "0,4294967295," + std::to_string(ULONG_MAX));
+  }
+  {
+    // Every length across several buffer boundaries, mixed with escapes:
+    // output equals the independently built expectation.
+    bool all = true;
+    for (size_t n = 0; n < 700; n += 7) {
+      std::string got, want = "[";
+      JsonOut o(&string_sink, &got);
+      o.str("[");
+      for (size_t i = 0; i < n; ++i) {
+        const char c = static_cast<char>("ab\"\\\x01z"[i % 6]);
+        o.jstr(&c, 1);
+        want += c == '"' ? "\"\\\"\"" : c == '\\' ? "\"\\\\\"" : c == 1 ? "\"\\u0001\"" :
+                std::string("\"") + c + "\"";
+        o.num(i);
+        want += std::to_string(i);
+      }
+      o.str("]");
+      want += "]";
+      o.flush();
+      all &= got == want;
+    }
+    check("chunked output equals expectation at every length", all);
+  }
+  {
+    std::string got;
+    JsonOut o(&string_sink, &got);
+    const char bin[] = {'a', static_cast<char>(0xff), 'b'};
+    o.jstr(bin, 3);
+    o.jstr("K\xc3\xbc" "che", 6);
+    o.flush();
+    check("jstr: invalid UTF-8 escaped, valid UTF-8 raw",
+          got == "\"a\\u00ffb\"\"K\xc3\xbc" "che\"");
+  }
+  {
+    int calls = 0;
+    auto fail = [](void *ctx, const char *, size_t) {
+      ++*static_cast<int *>(ctx);
+      return false;
+    };
+    JsonOut o(fail, &calls);
+    for (int i = 0; i < 2000; ++i) o.str("x");
+    o.flush();
+    check("sink failure: no further sink calls", !o.ok() && calls == 1);
+  }
+  {
+    // GET /mdns keys: counters must not collide with each other or with
+    // the config/state keys around them.
+    const char *fixed[] = {"enabled", "active", "rate", "allow", "hosts",
+                           "learned", "learn_full", "learn_skip", "rx_ap",
+                           "rx_sta"};
+    bool uniq = true;
+    for (int a = 0; a < kReasonCount; ++a) {
+      const char *na = reason_name(static_cast<Reason>(a));
+      for (int b = a + 1; b < kReasonCount; ++b)
+        uniq &= std::strcmp(na, reason_name(static_cast<Reason>(b))) != 0;
+      for (const char *f : fixed) uniq &= std::strcmp(na, f) != 0;
+    }
+    check("GET /mdns keys unique (counter names vs state keys)", uniq);
+  }
+}
+
 int main() {
   test_read_name();
   test_text();
   test_allow();
   test_filter();
+  test_json();
   std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

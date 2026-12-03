@@ -30,7 +30,7 @@ bool svc_char(char c) {
 
 const char *const kReasonNames[kReasonCount] = {
     "fwd_query", "fwd_resp", "malformed", "direction", "opcode",
-    "nomatch",   "rate",     "own",       "not_mcast", "src_port",
+    "nomatch",   "rate_drop", "own",      "not_mcast", "src_port",
     "oversize",  "out_down", "send_fail"};
 
 // Names inside rdata (RFC 6762 18.14 lets them be compressed): each must
@@ -245,6 +245,54 @@ bool url_decode(char *s) {
   }
   *o = 0;
   return true;
+}
+
+void JsonOut::put(const char *s, size_t l) {
+  while (l) {
+    if (n_ == sizeof(buf_)) flush();
+    const size_t k = l < sizeof(buf_) - n_ ? l : sizeof(buf_) - n_;
+    std::memcpy(buf_ + n_, s, k);
+    n_ += k;
+    s += k;
+    l -= k;
+  }
+}
+
+void JsonOut::str(const char *s) { put(s, std::strlen(s)); }
+
+void JsonOut::num(unsigned long v) {
+  char t[20];
+  size_t i = sizeof(t);
+  do {
+    t[--i] = static_cast<char>('0' + v % 10);
+    v /= 10;
+  } while (v);
+  put(t + i, sizeof(t) - i);
+}
+
+void JsonOut::jstr(const char *s, size_t l) {
+  static const char hx[] = "0123456789abcdef";
+  const bool utf8 = valid_utf8(reinterpret_cast<const uint8_t *>(s), l);
+  put("\"", 1);
+  for (size_t i = 0; i < l; ++i) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c == '"' || c == '\\') {
+      const char e[2] = {'\\', static_cast<char>(c)};
+      put(e, 2);
+    } else if (c < 0x20 || c == 0x7f || (c >= 0x80 && !utf8)) {
+      const char e[6] = {'\\', 'u', '0', '0', hx[c >> 4], hx[c & 15]};
+      put(e, 6);
+    } else {
+      put(s + i, 1);
+    }
+  }
+  put("\"", 1);
+}
+
+bool JsonOut::flush() {
+  if (n_ && ok_) ok_ = sink_(ctx_, buf_, n_);
+  n_ = 0;
+  return ok_;
 }
 
 Filter::Filter() {

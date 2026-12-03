@@ -18,7 +18,6 @@
 #include "mdns.h"
 #include "nvs.h"
 
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -308,53 +307,16 @@ bool save_cfg(bool en, const char *allow) {
   return e == ESP_OK;
 }
 
-// Small chunked-JSON writer: appends, flushes when full.
-struct Out {
-  explicit Out(httpd_req_t *r) : req(r) {}
+bool chunk_sink(void *ctx, const char *data, size_t len) {
+  return httpd_resp_send_chunk(static_cast<httpd_req_t *>(ctx), data, len) == ESP_OK;
+}
+
+// Chunked JSON response on top of mdnsr::JsonOut.
+struct Out : mdnsr::JsonOut {
+  explicit Out(httpd_req_t *r) : JsonOut(&chunk_sink, r), req(r) {}
   httpd_req_t *req;
-  char buf[384];
-  size_t n = 0;
-  bool ok = true;
-  void flush() {
-    if (n && ok) ok = httpd_resp_send_chunk(req, buf, n) == ESP_OK;
-    n = 0;
-  }
-  void put(const char *s, size_t l) {
-    while (l) {
-      if (n == sizeof(buf)) flush();
-      const size_t k = l < sizeof(buf) - n ? l : sizeof(buf) - n;
-      std::memcpy(buf + n, s, k);
-      n += k;
-      s += k;
-      l -= k;
-    }
-  }
-  void str(const char *s) { put(s, std::strlen(s)); }
-  void fmt(const char *f, unsigned long v) {
-    char t[24];
-    const int l = std::snprintf(t, sizeof(t), f, v);
-    if (l > 0) put(t, static_cast<size_t>(l));
-  }
-  // JSON string. Bytes >= 0x80 pass through when the whole string is valid
-  // UTF-8, else each is written as \u00XX (TXT values may be binary).
-  void jstr(const char *s, size_t l) {
-    const bool utf8 = mdnsr::valid_utf8(reinterpret_cast<const uint8_t *>(s), l);
-    put("\"", 1);
-    for (size_t i = 0; i < l; ++i) {
-      const unsigned char c = static_cast<unsigned char>(s[i]);
-      if (c == '"' || c == '\\') {
-        const char e[2] = {'\\', static_cast<char>(c)};
-        put(e, 2);
-      } else if (c < 0x20 || c == 0x7f || (c >= 0x80 && !utf8)) {
-        fmt("\\u%04lx", c);
-      } else {
-        put(s + i, 1);
-      }
-    }
-    put("\"", 1);
-  }
   esp_err_t end() {
-    flush();
+    bool ok = flush();
     if (ok) ok = httpd_resp_send_chunk(req, nullptr, 0) == ESP_OK;
     return ok ? ESP_OK : ESP_FAIL;
   }
@@ -371,7 +333,9 @@ esp_err_t send_state(httpd_req_t *req) {
   Out o(req);
   o.str(en ? "{\"enabled\":true" : "{\"enabled\":false");
   o.str(s.active ? ",\"active\":true" : ",\"active\":false");
-  o.fmt(",\"rate\":%lu,\"allow\":[", CONFIG_NBP_MDNS_REFLECTOR_RATE);
+  o.str(",\"rate\":");
+  o.num(CONFIG_NBP_MDNS_REFLECTOR_RATE);
+  o.str(",\"allow\":[");
   char t[200];
   for (size_t i = 0; i < s.n_allow; ++i) {
     const size_t l = mdnsr::wire_to_json(s.allow[i], s.allow_len[i], t, sizeof(t));
@@ -384,17 +348,25 @@ esp_err_t send_state(httpd_req_t *req) {
     const size_t l = mdnsr::wire_to_json(s.hosts[i].name, s.hosts[i].len, t, sizeof(t));
     o.str(i ? ",{\"name\":\"" : "{\"name\":\"");
     o.put(t, l);
-    o.fmt("\",\"ttl\":%lu}", s.hosts[i].expires_s - s.now_s);
+    o.str("\",\"ttl\":");
+    o.num(s.hosts[i].expires_s - s.now_s);
+    o.str("}");
   }
-  o.fmt("],\"learned\":%lu", s.learned);
-  o.fmt(",\"learn_full\":%lu", s.learn_full);
-  o.fmt(",\"learn_skip\":%lu", s.learn_skip);
-  o.fmt(",\"rx_ap\":%lu", s.rx[0]);
-  o.fmt(",\"rx_sta\":%lu", s.rx[1]);
+  o.str("],\"learned\":");
+  o.num(s.learned);
+  o.str(",\"learn_full\":");
+  o.num(s.learn_full);
+  o.str(",\"learn_skip\":");
+  o.num(s.learn_skip);
+  o.str(",\"rx_ap\":");
+  o.num(s.rx[0]);
+  o.str(",\"rx_sta\":");
+  o.num(s.rx[1]);
   for (int r = 0; r < mdnsr::kReasonCount; ++r) {
     o.str(",\"");
     o.str(mdnsr::reason_name(static_cast<Reason>(r)));
-    o.fmt("\":%lu", s.cnt[r]);
+    o.str("\":");
+    o.num(s.cnt[r]);
   }
   o.str("}");
   return o.end();
@@ -433,8 +405,11 @@ esp_err_t send_query(httpd_req_t *req, char *svc, const char *query) {
   o.jstr(svc, std::strlen(svc));
   o.str(",\"proto\":");
   o.jstr(dot + 1, std::strlen(dot + 1));
-  o.fmt(",\"ms\":%lu", static_cast<unsigned long>(ms));
-  o.fmt(",\"took_ms\":%lu,\"results\":[", took);
+  o.str(",\"ms\":");
+  o.num(static_cast<unsigned long>(ms));
+  o.str(",\"took_ms\":");
+  o.num(took);
+  o.str(",\"results\":[");
   bool first = true;
   for (const mdns_result_t *r = res; r != nullptr; r = r->next) {
     o.str(first ? "{\"if\":" : ",{\"if\":");
@@ -447,8 +422,11 @@ esp_err_t send_query(httpd_req_t *req, char *svc, const char *query) {
     o.str(",\"hostname\":");
     if (r->hostname) o.jstr(r->hostname, std::strlen(r->hostname));
     else o.str("null");
-    o.fmt(",\"port\":%lu", r->port);
-    o.fmt(",\"ttl\":%lu,\"ipv4\":[", r->ttl);
+    o.str(",\"port\":");
+    o.num(r->port);
+    o.str(",\"ttl\":");
+    o.num(r->ttl);
+    o.str(",\"ipv4\":[");
     bool f4 = true;
     for (const mdns_ip_addr_t *a = r->addr; a != nullptr; a = a->next) {
       if (a->addr.type != ESP_IPADDR_TYPE_V4) continue;

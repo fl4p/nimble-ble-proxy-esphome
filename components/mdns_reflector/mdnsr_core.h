@@ -91,6 +91,31 @@ bool valid_utf8(const uint8_t *s, size_t l);
 // or a decoded NUL (s is then unspecified).
 bool url_decode(char *s);
 
+// Buffered JSON writer. Text goes through put()/str() verbatim, numbers
+// through num() and strings through jstr(); there is no printf, so no
+// format can outgrow a scratch buffer. A full buffer goes to `sink`, which
+// returns false on error (later writes are then dropped).
+class JsonOut {
+ public:
+  using Sink = bool (*)(void *ctx, const char *data, size_t len);
+  JsonOut(Sink sink, void *ctx) : sink_(sink), ctx_(ctx) {}
+  void put(const char *s, size_t l);
+  void str(const char *s);
+  void num(unsigned long v);
+  // Quoted JSON string: '"' and '\' escaped, controls and DEL as \u00XX,
+  // bytes >= 0x80 raw when s is valid UTF-8, else \u00XX.
+  void jstr(const char *s, size_t l);
+  bool flush();  // false once a sink call failed
+  bool ok() const { return ok_; }
+
+ private:
+  Sink sink_;
+  void *ctx_;
+  char buf_[256];
+  size_t n_ = 0;
+  bool ok_ = true;
+};
+
 class Filter {
  public:
   Filter();

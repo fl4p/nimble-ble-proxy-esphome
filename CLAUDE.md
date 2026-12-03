@@ -583,7 +583,7 @@
   (`name`, `ttl` s left), `learned`, `learn_full` (evictions),
   `learn_skip`, `rx_ap`, `rx_sta` and
   one counter per reason (`fwd_query`, `fwd_resp`, `malformed`,
-  `direction`, `opcode`, `nomatch`, `rate`, `own`, `not_mcast`,
+  `direction`, `opcode`, `nomatch`, `rate_drop`, `own`, `not_mcast`,
   `src_port`, `oversize`, `out_down`, `send_fail`). `POST
   /mdns?enabled=0|1&allow=_a._tcp,_b._udp` with `X-NBP-Confirm: yes`; NVS
   `mdnsr`/`en` (u8), `mdnsr`/`allow` (normalised list); an allowlist change
@@ -592,19 +592,26 @@
   `mdns_query_ptr` on the router itself (all netifs, 100..5000 ms, blocks
   the httpd task that long) and returns `results[]` with `if`, `instance`,
   `hostname`, `port`, `ttl`, `ipv4[]`, `txt{}` (bytes >= 0x80 raw when
-  the string is valid UTF-8, else `\u00XX`).
+  the string is valid UTF-8, else `\u00XX`). The JSON goes through
+  `mdnsr::JsonOut` (literals, `num`, `jstr`, chunked to a sink); no
+  printf into a scratch buffer: the old `fmt` passed snprintf's
+  untruncated length to `put` and leaked stack bytes into `/mdns?query=`.
 - **Host test:** `c++ -std=c++17 -Wall -Wextra -Werror
   -fsanitize=address,undefined -I components/mdns_reflector
   components/mdns_reflector/mdnsr_core.cpp
   components/mdns_reflector/host_test/test_mdnsr_core.cpp -o /tmp/t &&
   /tmp/t` (HA-style response, IDF `mdns_query_ptr` query, QU clearing,
   pointer loops, header pointers, rdata names, learning limits,
-  truncations at every length, 200k random packets, bit flips). Known-bad
+  truncations at every length, 200k random packets, bit flips, JSON
+  writer at every chunk length, unique `GET /mdns` keys). Known-bad
   (2026-12-03): dropping the trailing-byte, rdata-name, NSEC-name,
   header-pointer, label-type, direction, authority, `<label>.local`, QU or
   rate checks each fails named tests; returning on the first match before
   the rest is validated fails 4 and aborts under ASan; pointers allowed
-  anywhere with no jump limit hangs.
+  anywhere with no jump limit hangs. JSON writer: a 24-byte snprintf
+  scratch in `str` aborts under ASan; a lost byte at a chunk boundary,
+  no UTF-8 check, an ignored sink failure or the counter named `rate`
+  each fails a named test; `flush` not resetting the buffer hangs.
 - **Bench profile:** `sdkconfig.defaults.bench-quad` (after the PSRAM
   fragment): quad PSRAM for an ESP32-S3FH4R2, `NBP_SWITCH_OUT` off.
 - **Not verified on hardware yet** (as of the commit): coexistence with
