@@ -52,6 +52,9 @@
 
 #if CONFIG_NBP_NAT_ROUTER
 #include "nat_router.h"
+#if CONFIG_NBP_MDNS_REFLECTOR
+#include "mdns_reflector.h"
+#endif
 #endif
 
 #if CONFIG_NBP_MODBUS_BRIDGE
@@ -388,6 +391,12 @@ extern "C" void app_main() {
   // in APSTA mode and NAT its clients out through the STA uplink, then
   // expose /nat + /portmap on the shared dashboard httpd. start() must
   // run before register_endpoints so the GET reflects the live AP state.
+#if CONFIG_NBP_MDNS_REFLECTOR
+  // One-way mDNS reflector, opened and closed with the NAT SoftAP.
+  mdns_reflector::start();
+  nat_router::set_ap_state_hook(&mdns_reflector::set_ap);
+  mdns_reflector::register_endpoints(ota::handle());
+#endif
   nat_router::start();
   nat_router::register_endpoints(ota::handle());
 #if CONFIG_NBP_NAT_THROUGHPUT

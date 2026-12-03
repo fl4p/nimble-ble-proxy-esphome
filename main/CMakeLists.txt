@@ -12,6 +12,7 @@ idf_component_register(
         improv_ble
         ws_proxy
         nat_router
+        mdns_reflector
         dhcps_hostname
         liveness_wdt
         serial_provision

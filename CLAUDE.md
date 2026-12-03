@@ -515,6 +515,102 @@
   materialise the `default y`. Watch for this whenever adding a Kconfig symbol
   to a configured tree.
 
+## mDNS reflector (`NBP_MDNS_REFLECTOR`, `components/mdns_reflector`, 2026-12-03)
+
+- **Why:** NAT'd SoftAP clients (Fugu converters) must find Home Assistant
+  by mDNS (`_home-assistant._tcp.local`), and multicast does not cross the
+  NAPT. The LAN addresses in HA's answers (192.168.1.200) are reachable
+  from the SoftAP through NAPT, so answers are forwarded verbatim.
+- **One way only.** SoftAP queries go out on the STA netif, STA responses
+  go out on the SoftAP. Never AP->LAN responses (192.168.4.x addresses mean
+  nothing there), never LAN->AP queries. Two routers in a chain therefore
+  cannot loop. Sent to 224.0.0.251:5353 from port 5353, IP TTL 255.
+- **Filter** (`mdnsr_core.{h,cpp}`, pure C++, host test below): a query
+  passes if a question name is an allowlisted service, `<instance>.<service>`
+  or a learned host; a response if an answer or additional record name
+  does (authority does not count). SRV targets of allowlisted instances in
+  forwarded responses are learned (8 entries, expiry = SRV TTL capped at
+  3600 s, TTL 0 forgets, full table evicts the soonest-expiring), so later
+  A queries/answers for `<uuid>.local` pass. Only `<label>.local` targets
+  with no leading `_` are learned (`learn_skip` counts the rest): a LAN
+  host could otherwise widen the allowlist with a target like
+  `_airplay._tcp.local`, or the root, which every OPT record carries. Forwarded queries get the QU
+  bit cleared in every question (IDF's `mdns_query_srv/txt/a` send QU,
+  `mdns_query_ptr` does not), so HA answers by multicast. The whole message
+  is validated before any match counts: header, opcode/rcode 0, every
+  name (label <= 63, 0x40/0x80 types refused, name <= 255 B, each
+  compression pointer past the header and below the start of its segment,
+  at most 16 jumps), rdata names of NS/CNAME/PTR/DNAME/MX/SRV/SOA/RP/NSEC
+  inside their rdlength (exactly at its end where nothing follows), counts
+  consistent and no trailing bytes. Rate limit per direction (token bucket,
+  `NBP_MDNS_REFLECTOR_RATE`, 20/s) after the match. Also dropped: source is
+  one of the router's own addresses, destination not 224.0.0.251, source
+  port not 5353, > 1472 B, output netif down. Every reason has a counter.
+- **Plumbing:** two raw lwIP UDP pcbs on 224.0.0.251:5353 (`SOF_REUSEADDR`,
+  `udp_bind_netif` to the SoftAP and the STA netif, IGMP joined per netif),
+  callbacks in the tcpip thread; no task, no socket fd. Bound to the group,
+  not ANY: `udp_input` gives a unicast datagram to the first matching
+  catch-all pcb only (RXTOALL copies multicast and broadcast only), so a
+  later-bound ANY pcb would take unicast 5353 (answers to the router's own
+  QU probes, direct queries) away from the mdns socket. State is owned by
+  the tcpip thread, the HTTP handlers reach it with `tcpip_api_call`.
+  Static RAM: one 1472 B RX buffer + the filter (~1.5 KiB). Per forwarded
+  packet one `PBUF_RAM` pbuf (the send); nothing is logged from the tcpip
+  thread (3 KiB stack).
+- **The mdns component must use its socket backend.** The default lwIP
+  backend binds `IP_ANY:5353` without `SOF_REUSEADDR`
+  (`mdns_networking_lwip.c:79`), so lwIP refuses a second 5353 bind. The
+  gate `select`s `MDNS_NETWORKING_SOCKET` (+ `LWIP_SO_REUSE`,
+  `LWIP_SO_REUSE_RXTOALL`, which copies each multicast to every matching
+  pcb), and the reflector `#error`s without them. What that backend changes
+  (mdns 1.11.1, `mdns_networking_socket.c`): one dual-stack socket per
+  netif (STA + SoftAP), so `LWIP_MAX_SOCKETS` 16 -> 18 in
+  `sdkconfig.defaults`; a "mdns recv task" (3 KiB stack, prio 5, internal
+  RAM) in `select()` with a 1 s timeout; a static 1460 B receive buffer and
+  four mallocs per received packet; the router's own mDNS packets go out
+  with `CONFIG_LWIP_IP_DEFAULT_TTL` (64), not 255 (it sets no
+  `IP_MULTICAST_TTL`; RFC 6762 11: SHOULD 255, only queriers of the 2004
+  draft drop other TTLs); every received packet is treated as multicast
+  (`multicast = 1`, a TODO in the backend).
+  Netif up/down handling is the same code for both backends
+  (`mdns_netif.c`); a SoftAP stop closes its socket, a start reopens it.
+- **Lifecycle:** `nat_router::set_ap_state_hook` (wired in `main.cpp`)
+  opens the pcbs when `ap_up()` has NAPT on and closes them in `ap_down()`
+  (dashboard toggle, `pause_for_ota`) and on a refused bring-up. STA
+  reconnects and IP changes need nothing: the pcbs are bound to the netif,
+  the own-address check reads the netifs live.
+- **Runtime:** `GET /mdns` → `enabled`, `active`, `rate`, `allow`, `hosts`
+  (`name`, `ttl` s left), `learned`, `learn_full` (evictions),
+  `learn_skip`, `rx_ap`, `rx_sta` and
+  one counter per reason (`fwd_query`, `fwd_resp`, `malformed`,
+  `direction`, `opcode`, `nomatch`, `rate`, `own`, `not_mcast`,
+  `src_port`, `oversize`, `out_down`, `send_fail`). `POST
+  /mdns?enabled=0|1&allow=_a._tcp,_b._udp` with `X-NBP-Confirm: yes`; NVS
+  `mdnsr`/`en` (u8), `mdnsr`/`allow` (normalised list); an allowlist change
+  forgets learned hosts. Entries must be `_svc._tcp|_udp[.local]`, at most
+  4. `GET /mdns?query=_home-assistant._tcp[&ms=3000]` runs
+  `mdns_query_ptr` on the router itself (all netifs, 100..5000 ms, blocks
+  the httpd task that long) and returns `results[]` with `if`, `instance`,
+  `hostname`, `port`, `ttl`, `ipv4[]`, `txt{}` (bytes >= 0x80 raw when
+  the string is valid UTF-8, else `\u00XX`).
+- **Host test:** `c++ -std=c++17 -Wall -Wextra -Werror
+  -fsanitize=address,undefined -I components/mdns_reflector
+  components/mdns_reflector/mdnsr_core.cpp
+  components/mdns_reflector/host_test/test_mdnsr_core.cpp -o /tmp/t &&
+  /tmp/t` (HA-style response, IDF `mdns_query_ptr` query, QU clearing,
+  pointer loops, header pointers, rdata names, learning limits,
+  truncations at every length, 200k random packets, bit flips). Known-bad
+  (2026-12-03): dropping the trailing-byte, rdata-name, NSEC-name,
+  header-pointer, label-type, direction, authority, `<label>.local`, QU or
+  rate checks each fails named tests; returning on the first match before
+  the rest is validated fails 4 and aborts under ASan; pointers allowed
+  anywhere with no jump limit hangs.
+- **Bench profile:** `sdkconfig.defaults.bench-quad` (after the PSRAM
+  fragment): quad PSRAM for an ESP32-S3FH4R2, `NBP_SWITCH_OUT` off.
+- **Not verified on hardware yet** (as of the commit): coexistence with
+  the socket-backend mdns on a live netif, the router's own
+  `_esphomelib._tcp` still found by HA, a Fugu finding HA through the NAT.
+
 ## BLE bonding (NBP_SMP) — two paths, and why the second one exists
 
 - The proxy can bond as a **central**: `NimBLEDevice::setSecurityAuth(bond,
@@ -655,7 +751,7 @@
 
 - **Every state-changing `POST` needs a non-safelisted header.** `/level`,
   `/txpower`, `/cpufreq`, `/scan`, `/advitvl`, `/wifips`, `/hostname`,
-  `/passkey`, `/liveness`, `/trace`, `/reboot`, `/clone`, `/update` need
+  `/passkey`, `/liveness`, `/trace`, `/reboot`, `/clone`, `/update`, `/mdns` need
   `X-NBP-Confirm: yes` (`include/http_confirm.h`, one shared header for all
   new guards); `/nat`, `/portmap` (`X-Nat-Confirm`), `/bond`
   (`X-Bond-Confirm`), `/crash`, `/crash-test` (`X-Crash-Confirm`) keep their

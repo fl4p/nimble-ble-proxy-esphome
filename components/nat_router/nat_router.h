@@ -37,6 +37,11 @@ void register_endpoints(void *httpd_handle);
 void pause_for_ota();
 void resume_after_ota();
 
+// Called with the SoftAP esp_netif_t* and true once the SoftAP is up with
+// NAPT on, false when it goes down (toggle, OTA pause, failed bring-up).
+// Set before start(). Runs on the caller's task, never the tcpip thread.
+void set_ap_state_hook(void (*hook)(void *ap_netif, bool up));
+
 #if CONFIG_NBP_NAT_THROUGHPUT
 // Cumulative bytes forwarded between the SoftAP clients and the STA uplink
 // since boot, tallied by the lwIP forward hook (nbp_ip4_canforward):

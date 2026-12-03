@@ -113,7 +113,9 @@ CONFIG_NIMBLE_CPP_LOG_LEVEL_INFO=y
 #   plus headroom for clone.mirror upstream and any in-flight close()
 # 8 was right on the edge and tipped over once HA + a browser tab were
 # both live; 16 leaves ~6 slots of slack with no measurable RAM cost.
-CONFIG_LWIP_MAX_SOCKETS=16
+# The mDNS reflector (NAT builds) switches mdns to its socket backend: one
+# socket per netif (STA + SoftAP), so +2.
+CONFIG_LWIP_MAX_SOCKETS=18
 CONFIG_LWIP_SO_REUSE=y
 # api_server sets SO_LINGER {1,0} so a dead or reaped HA connection is
 # aborted (RST) instead of lingering in FIN-WAIT with its unsent data

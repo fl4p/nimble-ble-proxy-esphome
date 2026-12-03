@@ -1,0 +1,9 @@
+# Bench ESP32-S3FH4R2 (4 MB embedded flash, 2 MB QUAD PSRAM): the .231 PSRAM
+# profile with quad instead of octal PSRAM and without the switch output (on
+# the bench board GPIO14 is a gate-driver pin and must never be driven).
+# Layer it after the PSRAM fragment, in its own build dir:
+#   idf.py -B build-mdnsr-bench -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-mdnsr-bench/sdkconfig \
+#     -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.psram;sdkconfig.defaults.bench-quad" build
+# SPIRAM_IGNORE_NOTFOUND stays on (PSRAM fragment): boots without PSRAM too.
+CONFIG_SPIRAM_MODE_QUAD=y
+CONFIG_NBP_SWITCH_OUT=n

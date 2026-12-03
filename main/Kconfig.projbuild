@@ -372,6 +372,35 @@ config NBP_NAT_THROUGHPUT
         packet plus two 64-bit counters; off, the hook compiles out
         entirely and lwIP's forward path is untouched.
 
+config NBP_MDNS_REFLECTOR
+    bool "One-way mDNS reflector (SoftAP clients find LAN services)"
+    depends on NBP_NAT_ROUTER
+    default y
+    select MDNS_NETWORKING_SOCKET
+    select LWIP_SO_REUSE
+    select LWIP_SO_REUSE_RXTOALL
+    help
+        Forwards mDNS queries for allowlisted service types from SoftAP
+        clients to the LAN (QU bit cleared) and the matching LAN responses
+        back to the SoftAP, so a NAT'd client can discover e.g. Home
+        Assistant (_home-assistant._tcp). Never responses AP->LAN, never
+        queries LAN->AP. Runtime: GET/POST /mdns (NVS).
+
+        Needs a second UDP 5353 binding next to the mdns component, so it
+        switches mdns to its BSD-socket backend (SO_REUSEADDR): 2 more
+        sockets and a 3 KiB receive task. See CLAUDE.md "mDNS reflector".
+
+config NBP_MDNS_REFLECTOR_ALLOW
+    string "mDNS reflector default allowlist (comma list of service types)"
+    depends on NBP_MDNS_REFLECTOR
+    default "_home-assistant._tcp.local"
+
+config NBP_MDNS_REFLECTOR_RATE
+    int "mDNS reflector: forwarded packets per second per direction"
+    depends on NBP_MDNS_REFLECTOR
+    range 1 200
+    default 20
+
 config NBP_MODBUS_BRIDGE
     bool "RS485 <-> TCP byte bridge (Modbus RTU over TCP)"
     depends on NBP_WIFI

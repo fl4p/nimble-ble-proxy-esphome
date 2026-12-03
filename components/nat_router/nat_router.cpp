@@ -134,6 +134,7 @@ bool g_enabled = true;  // runtime SoftAP on/off (NVS-persisted)
 // Whether pause_for_ota() actually dropped the AP, so resume_after_ota()
 // only brings it back if it had been up (don't resurrect a user-disabled AP).
 bool g_ota_resume_ap = false;
+void (*g_ap_hook)(void *ap_netif, bool up) = nullptr;
 
 // Format a network-order IPv4 (ESP32 is little-endian, so the low byte is
 // the first octet) into dotted-quad.
@@ -516,6 +517,7 @@ void abort_ap_up() {
   esp_wifi_set_mode(WIFI_MODE_STA);
   NBP_COEX_PREFER(ESP_COEX_PREFER_BALANCE);
   g_enabled = false;
+  if (g_ap_hook) g_ap_hook(g_ap, false);
 }
 
 // Bring the SoftAP up: create the AP netif on first use, switch to APSTA
@@ -591,6 +593,7 @@ bool ap_up() {
   }
   apply_portmap();
   g_enabled = true;
+  if (g_ap_hook) g_ap_hook(g_ap, g_napt_on);
 
   char ap_s[16], sta_s[16];
   esp_netif_ip_info_t info = {};
@@ -608,6 +611,7 @@ bool ap_up() {
 // up; the AP netif is kept registered for a fast re-enable. This is the
 // runtime knob that brings the device back to the cooler STA-only duty.
 void ap_down() {
+  if (g_ap_hook) g_ap_hook(g_ap, false);
   if (g_ap != nullptr) esp_netif_napt_disable(g_ap);
   g_napt_on = false;  // lwIP freed the tables; the next enable re-checks
   remove_all_live();
@@ -989,6 +993,10 @@ void resume_after_ota() {
     ap_up();
   }
   g_ota_resume_ap = false;
+}
+
+void set_ap_state_hook(void (*hook)(void *ap_netif, bool up)) {
+  g_ap_hook = hook;
 }
 
 void start() {

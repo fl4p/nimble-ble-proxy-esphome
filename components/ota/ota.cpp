@@ -209,10 +209,14 @@ void start() {
 #if CONFIG_NBP_SWITCH_OUT
   cfg.max_uri_handlers += 2;  // /switch GET+POST
 #endif
+#if CONFIG_NBP_MDNS_REFLECTOR
+  cfg.max_uri_handlers += 2;  // /mdns GET+POST
+#endif
   // httpd takes up to 7 sockets (listen, ctrl, 5 clients) out of
-  // CONFIG_LWIP_MAX_SOCKETS=16, next to the api_server (1 listen + up to
-  // 4 clients), mDNS and clone.mirror; the modbus bridge (listen + client)
-  // raises the limit to 20 in its fragment. 5 clients let a phone + a
+  // CONFIG_LWIP_MAX_SOCKETS=18, next to the api_server (1 listen + up to
+  // 4 clients), mDNS (2 with the reflector's socket backend) and
+  // clone.mirror; the modbus bridge (listen + client) raises the limit to
+  // 20 in its fragment. 5 clients let a phone + a
   // desktop browser both poll /stats.json without httpd_accept_conn ENFILE.
   cfg.max_open_sockets = 5;
 
