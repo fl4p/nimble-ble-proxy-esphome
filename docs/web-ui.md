@@ -622,6 +622,20 @@ DHCP **option 12** (Host Name), empty when the client didn't send one;
 `static` is true when the MAC has a static lease. `leases` lists the static
 leases (`[{"mac":"70:04:1d:a6:ab:30","ip":"192.168.4.2"}]`).
 
+**On/off.** `POST /nat?enabled=0|1` (with `X-Nat-Confirm: yes`) drops or
+raises the SoftAP live and persists the choice in NVS, so it holds across
+reboots. A failed enable (no heap for the NAT table) is not persisted. While
+an OTA has the SoftAP paused, a toggle is refused.
+
+**Over BLE.** The BLE transport serves `GET /nat` as `{"enabled":bool}` and
+`POST /nat?enabled=0|1` (exactly `0` or `1`), so a SoftAP switched off over
+WiFi can be switched back on without WiFi. The POST answers `{"ok":true}`
+once the change is queued (one worker task applies the latest request;
+`ap_up()` takes about 1 s) and an error at once during an OTA; poll
+`GET /nat` for the result (a failed enable is only logged). AP credentials, leases and port maps
+stay HTTP-only. Example:
+`python3 scripts/ble_dashboard_probe.py "POST /nat?enabled=1" /nat`.
+
 **Static leases.** IDF's DHCP server hands out the pool in join order, so
 after a reboot a port-forward to a fixed IP reaches whichever client joined
 first. A static lease pins a MAC to an IP: the server always offers that

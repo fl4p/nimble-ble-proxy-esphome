@@ -418,6 +418,9 @@ extern "C" void app_main() {
   // currently the only other peripheral GATT is ble_clone, which has
   // its own one-shot init triggered by upstream discovery.
   ble_httpd::start();
+#if CONFIG_NBP_NAT_ROUTER
+  ble_httpd::set_nat_hooks(&nat_router::enabled, &nat_router::set_enabled_async);
+#endif
 #endif
 
 #if CONFIG_NBP_CLONE

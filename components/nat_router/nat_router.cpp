@@ -12,6 +12,7 @@
 #include "esp_wifi_ap_get_sta_list.h"  // wifi_sta_mac_ip_list_t, *_with_ip
 #include "esp_wifi_default.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
 
@@ -30,6 +31,7 @@
 // dhcps_hostname component's include dir, available here via REQUIRES.
 #include "nbp_lwip_hooks.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -848,20 +850,8 @@ esp_err_t nat_post(httpd_req_t *req) {
   }
 
   if (have_en) {
-    bool want = (en[0] == '1');
-    if (want != g_enabled) {
-      if (want) {
-        if (!ap_up()) {
-          // Not persisted: an enable that can't fit must not come back on
-          // every boot.
-          return httpd_resp_send_err(
-              req, HTTPD_500_INTERNAL_SERVER_ERROR,
-              "not enough heap for the NAT table; SoftAP left down");
-        }
-      } else {
-        ap_down();
-      }
-      save_enabled(want);
+    if (const char *err = nat_router::set_enabled(en[0] == '1')) {
+      return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, err);
     }
   }
 
@@ -975,24 +965,93 @@ esp_err_t portmap_post(httpd_req_t *req) {
 
 }  // namespace
 
+namespace {
+SemaphoreHandle_t g_mtx = nullptr;  // created in start()
+bool g_ota_paused = false;
+
+std::atomic<int8_t> g_want{-1};  // latest async request, -1 = none
+std::atomic<bool> g_worker{false};
+
+// One worker applies only the latest requested state, so a burst of
+// requests costs one task and the last one wins.
+void set_enabled_task(void *) {
+  do {
+    int8_t w;
+    while ((w = g_want.exchange(-1)) >= 0) {
+      if (const char *err = set_enabled(w == 1)) {
+        ESP_LOGW(TAG, "SoftAP %s: %s", w ? "enable" : "disable", err);
+      }
+    }
+    g_worker = false;
+  } while (g_want.load() >= 0 && !g_worker.exchange(true));
+  vTaskDelete(nullptr);
+}
+}  // namespace
+
+const char *set_enabled(bool want) {
+  if (g_mtx == nullptr) return "NAT router not started";
+  xSemaphoreTake(g_mtx, portMAX_DELAY);
+  const char *err = nullptr;
+  if (g_ota_paused) {
+    err = "OTA in progress";
+  } else if (want != g_enabled) {
+    if (want && !ap_up()) {
+      // Not persisted: an enable that can't fit must not come back on
+      // every boot.
+      err = "not enough heap for the NAT table; SoftAP left down";
+    } else {
+      if (!want) ap_down();
+      save_enabled(want);
+    }
+  }
+  xSemaphoreGive(g_mtx);
+  return err;
+}
+
+const char *set_enabled_async(bool want) {
+  // ap_up() blocks ~1 s and may create the AP netif: keep it off the caller's
+  // (small) task stack.
+  if (g_mtx == nullptr) return "NAT router not started";
+  if (g_ota_paused) return "OTA in progress";
+  g_want = want ? 1 : 0;
+  if (!g_worker.exchange(true) &&
+      xTaskCreate(set_enabled_task, "nat_set", 6144, nullptr, 5, nullptr) !=
+          pdPASS) {
+    g_worker = false;
+    g_want = -1;
+    return "no memory for task";
+  }
+  return nullptr;
+}
+
+bool enabled() { return g_enabled; }
+
 void pause_for_ota() {
   // Drop the SoftAP for the duration of an OTA so the radio isn't split
   // between APSTA forwarding and the upload. ap_down() keeps the STA link
   // (and thus the OTA TCP stream + dashboard) up — only the AP goes away.
+  if (g_mtx == nullptr) return;  // start() never ran: no SoftAP
+  xSemaphoreTake(g_mtx, portMAX_DELAY);
+  g_ota_paused = true;
   g_ota_resume_ap = g_enabled;
   if (g_enabled) {
     ESP_LOGI(TAG, "OTA: dropping SoftAP to free the radio");
     ap_down();
   }
+  xSemaphoreGive(g_mtx);
 }
 
 void resume_after_ota() {
   // Only on OTA failure (success reboots). Restore the AP iff we dropped it.
+  if (g_mtx == nullptr) return;
+  xSemaphoreTake(g_mtx, portMAX_DELAY);
   if (g_ota_resume_ap) {
     ESP_LOGI(TAG, "OTA failed: restoring SoftAP");
     ap_up();
   }
   g_ota_resume_ap = false;
+  g_ota_paused = false;
+  xSemaphoreGive(g_mtx);
 }
 
 void set_ap_state_hook(void (*hook)(void *ap_netif, bool up)) {
@@ -1000,6 +1059,8 @@ void set_ap_state_hook(void (*hook)(void *ap_netif, bool up)) {
 }
 
 void start() {
+  g_mtx = xSemaphoreCreateMutex();
+  configASSERT(g_mtx);
   load_ap_creds();
   load_portmap();
   // Before ap_up(): the DHCP server must know the reservations before the

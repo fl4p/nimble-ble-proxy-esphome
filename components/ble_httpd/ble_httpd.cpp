@@ -46,6 +46,8 @@ std::atomic<bool> g_started{false};
 std::atomic<bool> g_activated{false};
 NimBLEServer *g_server = nullptr;
 NimBLECharacteristic *g_resp_chr = nullptr;
+bool (*g_nat_get)() = nullptr;
+const char *(*g_nat_set)(bool) = nullptr;
 
 // One response buffer reused across requests. Single connection
 // serialises one in-flight request — fine for a dashboard. 4 KB fits
@@ -251,6 +253,22 @@ size_t dispatch(const char *method, char *path, char *out, size_t cap) {
         out, cap, on ? "{\"trace\":true}" : "{\"trace\":false}"));
   }
 
+  if (g_nat_get && g_nat_set && std::strcmp(path, "/nat") == 0) {
+    if (is_post) {
+      const char *v = std::strstr(query, "&enabled=");
+      if (v) v += 9;
+      if (std::strncmp(query, "enabled=", 8) == 0) v = query + 8;
+      if (!v || (v[0] != '0' && v[0] != '1') || (v[1] && v[1] != '&')) {
+        return render_ok_or_error(out, cap, "need enabled=0|1");
+      }
+      return render_ok_or_error(out, cap, g_nat_set(v[0] == '1'));
+    }
+    if (is_get) {
+      return static_cast<size_t>(std::snprintf(
+          out, cap, "{\"enabled\":%s}", g_nat_get() ? "true" : "false"));
+    }
+  }
+
   if (is_post && std::strcmp(path, "/reboot") == 0) {
     api_server::stats::schedule_reboot();
     return static_cast<size_t>(std::snprintf(out, cap, "{\"ok\":true}"));
@@ -353,6 +371,11 @@ class ServerCb : public NimBLEServerCallbacks {
 ServerCb g_server_cb;
 
 }  // namespace
+
+void set_nat_hooks(bool (*get)(), const char *(*set)(bool)) {
+  g_nat_set = set;
+  g_nat_get = get;
+}
 
 void start() {
   if (g_started.exchange(true)) return;

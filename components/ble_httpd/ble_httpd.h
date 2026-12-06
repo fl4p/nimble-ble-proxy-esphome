@@ -36,6 +36,13 @@ void start();
 // signaling "built" and main's fallback timer can both call it.
 void activate();
 
+// Route GET /nat ({"enabled":bool}) and POST /nat?enabled=0|1 to the NAT
+// SoftAP toggle, so a SoftAP turned off over WiFi can be re-enabled over BLE.
+// `set` returns nullptr on success or an error string; it must not block
+// (runs on the NimBLE host task). POST answers before the change is applied:
+// poll GET /nat. Unset = "no route".
+void set_nat_hooks(bool (*get)(), const char *(*set)(bool));
+
 }  // namespace ble_httpd
 
 #endif  // CONFIG_NBP_BLE_HTTPD

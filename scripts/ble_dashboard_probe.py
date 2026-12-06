@@ -84,10 +84,20 @@ def fmt_preview(body: bytes, n: int = 120) -> str:
     return s
 
 
-async def find_device(name_hint: Optional[str], scan_seconds: float):
+async def find_device(name_hint: Optional[str], scan_seconds: float,
+                      adapter: Optional[str] = None,
+                      address: Optional[str] = None):
+    kw = {"adapter": adapter} if adapter else {}
+    if address:
+        print(f"scanning for {address}… (timeout {scan_seconds}s)")
+        d = await BleakScanner.find_device_by_address(
+            address, timeout=scan_seconds, **kw)
+        if d is None:
+            print("  not found", file=sys.stderr)
+        return d
     print(f"scanning for service {SVC[:8]}… (timeout {scan_seconds}s)")
     devices = await BleakScanner.discover(
-        timeout=scan_seconds, service_uuids=[SVC])
+        timeout=scan_seconds, service_uuids=[SVC], **kw)
     if not devices:
         print("  no devices found", file=sys.stderr)
         return None
@@ -102,11 +112,13 @@ async def find_device(name_hint: Optional[str], scan_seconds: float):
 
 
 async def run(args) -> int:
-    device = await find_device(args.name, args.scan)
+    device = await find_device(args.name, args.scan, args.adapter,
+                               args.address)
     if device is None:
         return 1
     print(f"\nconnecting to {device.name!r} {device.address}")
-    async with BleakClient(device, services=[SVC]) as client:
+    kw = {"adapter": args.adapter} if args.adapter else {}
+    async with BleakClient(device, services=[SVC], **kw) as client:
         dash = Dashboard(client)
         await dash.start()
         print("subscribed to RESPONSE; running calls…\n")
@@ -154,6 +166,11 @@ def main():
     ap.add_argument("--name", default=None,
                     help="prefer device whose name contains this substring "
                          "(default: pick the first match)")
+    ap.add_argument("--address", default=None,
+                    help="connect to this BLE address (also finds a device "
+                         "that does not advertise the dashboard service)")
+    ap.add_argument("--adapter", default=None,
+                    help="BlueZ adapter, e.g. hci0 (Linux only)")
     ap.add_argument("--scan", type=float, default=5.0,
                     help="scan duration seconds")
     ap.add_argument("--timeout", type=float, default=8.0,

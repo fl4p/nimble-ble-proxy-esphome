@@ -29,6 +29,15 @@ void start();
 // ota::handle(); a null handle disables the endpoints.
 void register_endpoints(void *httpd_handle);
 
+// Turn the SoftAP on/off and persist the choice in NVS. Returns nullptr on
+// success, else an error string (enable failed, nothing persisted).
+// Refused while an OTA has the SoftAP paused.
+const char *set_enabled(bool want);
+// Same, applied on a worker task (latest request wins); refuses at once
+// while an OTA has the SoftAP paused. Later failures are only logged.
+const char *set_enabled_async(bool want);
+bool enabled();
+
 // Drop / restore the SoftAP around an OTA download so the radio isn't split
 // between APSTA forwarding and the firmware upload (see ota::set_quiesce_hooks).
 // pause_for_ota() tears the AP down (the STA link stays up, so the OTA stream
