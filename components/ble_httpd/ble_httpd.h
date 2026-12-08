@@ -36,6 +36,9 @@ void start();
 // signaling "built" and main's fallback timer can both call it.
 void activate();
 
+// activate() ran: the GATT DB is registered and takes no more services.
+bool activated();
+
 // Route GET /nat ({"enabled":bool}) and POST /nat?enabled=0|1 to the NAT
 // SoftAP toggle, so a SoftAP turned off over WiFi can be re-enabled over BLE.
 // `set` returns nullptr on success or an error string; it must not block

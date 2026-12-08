@@ -18,6 +18,9 @@ const char *set_passkey(uint32_t pin);
 }
 #endif
 
+#if CONFIG_NBP_BLE_HTTPD
+#include "ble_httpd.h"
+#endif
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "http_confirm.h"
@@ -135,7 +138,7 @@ size_t build_clone_json(char *buf, size_t cap) {
   return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : cap - 1;
 }
 
-void start_if_enabled();
+bool start_if_enabled();
 
 const char *handle_clone_set(const char *query, bool *reboot_required) {
   if (reboot_required) *reboot_required = false;
@@ -182,14 +185,15 @@ const char *handle_clone_set(const char *query, bool *reboot_required) {
 #endif
 
   if (!config::set(next)) return "nvs write failed";
-  start_if_enabled();
+  const bool deferred = !start_if_enabled();
 
   // NimBLE's GATT DB is one-shot: changing the target MAC after the
   // mirror has been built means the next session's services may differ,
   // but we can't re-register. Surface this to the caller so the UI can
   // prompt for a reboot.
   if (reboot_required) {
-    *reboot_required = addr_changed && (mirror::stats().services > 0);
+    *reboot_required =
+        deferred || (addr_changed && (mirror::stats().services > 0));
   }
   return nullptr;
 }
@@ -223,24 +227,36 @@ esp_err_t clone_post(httpd_req_t *req) {
 
 }  // namespace
 
+bool target_enabled() {
+  const config::Target t = config::snapshot();
+  return t.enabled && t.address != 0;
+}
+
 // Start the upstream supervisor (12 KiB stack) if a target is enabled.
 // Idempotent. Without a target the task would only idle, so a device with
 // clone compiled in but disabled keeps those 12 KiB of heap; enabling a
-// target via POST /clone starts it then.
-void start_if_enabled() {
-  const config::Target t = config::snapshot();
-  if (!t.enabled || t.address == 0) return;
+// target via POST /clone starts it then. Returns false when a target is
+// enabled but has to wait for a reboot.
+bool start_if_enabled() {
+  if (!target_enabled()) return true;
+#if CONFIG_NBP_BLE_HTTPD
+  // The dashboard registered the one-shot GATT DB without a mirror.
+  if (ble_httpd::activated() && mirror::stats().services == 0) {
+    ESP_LOGW(TAG, "GATT DB already registered; reboot to start the clone");
+    return false;
+  }
+#endif
   if (upstream::start()) {
     ESP_LOGI(TAG, "supervisor running");
   } else {
     ESP_LOGE(TAG, "the supervisor is NOT running (no heap)");
   }
+  return true;
 }
 
 void init() {
   upstream::init();
-  const config::Target t = config::snapshot();
-  if (!t.enabled || t.address == 0) {
+  if (!target_enabled()) {
     ESP_LOGI(TAG, "init done; no enabled target, supervisor not started");
     return;
   }

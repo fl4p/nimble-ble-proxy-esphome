@@ -403,6 +403,8 @@ void start() {
            SVC_UUID);
 }
 
+bool activated() { return g_activated.load(std::memory_order_relaxed); }
+
 void activate() {
   if (g_activated.exchange(true)) return;
   if (g_server == nullptr) {

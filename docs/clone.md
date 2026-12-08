@@ -627,8 +627,10 @@ session, after both ble_httpd's and clone's services are already in
   instead of `g_server->start()`. By the time it runs, the cloned
   services are sitting next to the dashboard service in `m_svcVec`,
   so they all register together.
-- `main` calls `ble_httpd::activate()` as a fallback when
-  `CONFIG_NBP_CLONE` is off so the dashboard still comes up.
+- `main` calls `ble_httpd::activate()` at boot when `CONFIG_NBP_CLONE`
+  is off or no clone target is enabled. Enabling a target after that
+  needs a reboot (`POST /clone` answers `reboot_required:true`; the
+  supervisor does not start, it would add services to a locked DB).
 
 Cross-reference 13.1 — `Server::start()` still requires the host to be
 idle, so the supervisor still disconnects the upstream link before

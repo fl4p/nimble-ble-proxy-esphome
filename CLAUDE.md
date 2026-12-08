@@ -145,6 +145,14 @@
   called `set_peripheral_ready()` (ble_httpd activated, clone mirror built),
   so it never advertises an empty payload or starts the GATT server early.
   Details: `docs/web-ui.md` "Re-advertising".
+- **The .231 field build ships the BLE dashboard** (`sdkconfig.defaults.switch`
+  sets `NBP_BLE_HTTPD=y`, 2026-12-08), so `/nat`, `/reboot`, `/txpower` work
+  over BLE while its Wi-Fi is off. Measured on that build: +5.0 KB flash,
+  +4.1 KB static DRAM (`g_resp_buf`), no IRAM; heap of the NimBLE server
+  objects unmeasured. With clone compiled in, `main` activates the dashboard at
+  boot only when no clone target is enabled; with an enabled target it waits
+  for the mirror (one-shot GATT DB), so an unreachable target leaves the
+  dashboard off. The BLE transport has no auth and no `X-NBP-Confirm`.
 - **The dashboard BLE-TX "off" option DOES do the full deinit** the auto-off
   supervisor avoids. The BLE TX-power dropdown has an `off` entry → `POST
   /txpower?ble=off` → `ble_backend::power_off()` → `NimBLEDevice::deinit(true)`

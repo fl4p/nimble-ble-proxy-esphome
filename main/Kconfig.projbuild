@@ -602,8 +602,10 @@ config NBP_BLE_HTTPD
 
         Note: this stub advertises its own service UUID. If NBP_CLONE
         is also enabled, NimBLE has a single advertising context — only
-        one of them gets advertised at a time. A real coordination
-        layer can be added later.
+        one of them gets advertised at a time. With an enabled clone
+        target the dashboard goes live with the mirror (one-shot GATT
+        DB); without one it goes live at boot and enabling a target
+        later needs a reboot.
 
 config NBP_IMPROV
     bool "Improv Wi-Fi over BLE in the provisioning window"

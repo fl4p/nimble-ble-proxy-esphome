@@ -34,6 +34,9 @@ namespace ble_clone {
 void init();
 void register_endpoints(void *httpd_handle);
 
+// A clone target is configured and enabled (NVS).
+bool target_enabled();
+
 // Transport-agnostic helpers, shared by clone_get / clone_post and by
 // the BLE dispatcher in components/ble_httpd. Same JSON shape as the
 // /clone HTTP endpoint.
@@ -41,7 +44,8 @@ size_t build_clone_json(char *buf, size_t cap);
 // Apply `key=value&…` updates from `query` (same params as the HTTP
 // POST). Returns nullptr on success and sets `*reboot_required` to
 // true when the target MAC changed after the mirror has already been
-// built (NimBLE GATT DB is one-shot). Returns a short error message
+// built (NimBLE GATT DB is one-shot), or when a target was enabled after
+// the dashboard registered the GATT DB without a mirror. Returns a short error message
 // on validation / persistence failures.
 const char *handle_clone_set(const char *query, bool *reboot_required);
 

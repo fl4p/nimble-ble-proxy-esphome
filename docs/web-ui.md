@@ -845,10 +845,14 @@ gets the service UUID added and `ble_backend::readvertise()` starts
 advertising (see "Re-advertising" under `/advitvl`). A scan
 pause/resume guards the registration to dodge a `BLE_HS_EBUSY` from
 NimBLE refusing GATT mutations while the scanner is active. When
-`CONFIG_NBP_CLONE` is also on, `ble_httpd::activate()` is called by
-`clone_mirror::finalize_server` instead of running independently —
-there must be exactly one `NimBLEServer::start()` per session and the
-clone path owns the timing. See clone pitfall 13.15.
+`CONFIG_NBP_CLONE` is also on and a clone target is enabled at boot,
+`ble_httpd::activate()` is called by `clone_mirror::finalize_server`
+instead of running independently — there must be exactly one
+`NimBLEServer::start()` per session and the clone path owns the timing
+(clone pitfall 13.15). Without an enabled target, `main` activates the
+dashboard at boot; a target enabled later (`POST /clone`) then answers
+`reboot_required:true` and the clone starts after the reboot. If the
+enabled target is never reached, the dashboard stays inactive.
 
 ### Web Bluetooth Connect button
 
@@ -908,8 +912,8 @@ unreachable.
     spawns the supervisor. The supervisor eventually calls
     `clone_mirror::finalize_server()` which calls `ble_httpd::activate()`
     so the dashboard service and any cloned services start together.
-17. *(BLE httpd, !clone)* `ble_httpd::activate()` — fallback that runs
-    when clone is compiled out so the dashboard still comes up.
+17. *(BLE httpd)* `ble_httpd::activate()` — runs here when clone is
+    compiled out or has no enabled target (`ble_clone::target_enabled()`).
 18. `api_server::stats::apply_tx_power_from_nvs()` — both radios must be
     up before set-power calls succeed.
 19. `api_server::stats::apply_scan_from_nvs()` — last; `scanner::set_duty`
@@ -940,7 +944,7 @@ unreachable.
 | `/stats.json` + `/level` + `/txpower` + `/cpufreq` + `/scan` + `/trace` + `/reboot` handlers | ~3 KB | <200 B |
 | `CONFIG_NBP_DEVICES_PANEL` | ~3 KB | ~12 KB |
 | `CONFIG_NBP_WEB_CONSOLE` | ~2 KB | 64 KB (or 8 KB without NimBLE DEBUG) |
-| `CONFIG_NBP_BLE_HTTPD` (GATT service + dispatcher) | ~4 KB | ~4 KB |
+| `CONFIG_NBP_BLE_HTTPD` (GATT service + dispatcher) | ~5 KB | ~4 KB |
 
 CDN payload (per page load, not on-device): uPlot ≈ 50 KB gzipped + ansi\_up
 ≈ 8 KB gzipped. Both cached aggressively by jsdelivr; no payload cost when

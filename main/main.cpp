@@ -463,17 +463,13 @@ extern "C" void app_main() {
 #endif
 
 #if CONFIG_NBP_BLE_HTTPD
-  // Fallback: if clone is disabled, or if the supervisor never
-  // finishes building (upstream unreachable), still activate ble_httpd
-  // so the dashboard is reachable. activate() is idempotent — when
-  // clone's finalize_server runs successfully, that becomes a no-op.
-  // The cost is the dashboard going live without cloned services
-  // present until clone catches up; subsequent clone connects work
-  // fine because activate() registered both ble_httpd and any clone
-  // services already in m_svcVec at that moment.
-#if !CONFIG_NBP_CLONE
-  ble_httpd::activate();
+  // The GATT DB is one-shot. With an enabled clone target, clone's
+  // finalize_server() activates the dashboard together with the mirror;
+  // otherwise activate now. A target enabled later needs a reboot.
+#if CONFIG_NBP_CLONE
+  if (!ble_clone::target_enabled())
 #endif
+    ble_httpd::activate();
 #endif
 
   // Both radios are up — apply persisted TX power overrides. Done last
