@@ -50,6 +50,10 @@ void start_and_wait_for_ip();
 // dashboard is reachable over WiFi (so the BLE peripheral can sleep).
 bool is_connected();
 
+// Number of IP_EVENT_STA_GOT_IP events this boot. A change between two
+// reads means the STA was up in between, however briefly.
+uint32_t up_count();
+
 // Disconnect bookkeeping, appended to /stats.json (via a provider wired in
 // main): ,"sta_disc":N,"sta_disc_reason":R,"sta_disc_rssi":dBm,
 // "sta_disc_down_ms":ms,"ap_disc":N,"ap_disc_reason":R,"ap_disc_mac":"…".

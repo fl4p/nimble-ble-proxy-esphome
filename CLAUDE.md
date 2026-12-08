@@ -159,8 +159,11 @@
   (host + controller). It's the explicit "I really want BLE gone" switch, so it
   accepts the consequences the auto-off path won't: ble_httpd + clone are torn
   down, and there is **no live re-enable** — like WiFi-off (`?wifi=0`) it is
-  runtime-only and **a reboot brings BLE back** at the stored dBm (so it can't
-  lock you out the way it can't brick). `powered_off()` latches the state;
+  runtime-only and **a reboot brings BLE back** at the stored dBm. It is refused
+  while WiFi is off, and `?wifi=0` is refused while BLE is off and in every build
+  without `NBP_BLE_HTTPD`; an accepted `wifi=0` arms a reboot
+  (`NBP_WIFI_OFF_REBOOT_SECS`, 600 s) first (2026-12-08: .231 took `wifi=0` on
+  a build without the BLE transport and stayed dark). `powered_off()` latches the state;
   `build_txpower_json` surfaces it as `"ble_off":true` (the dropdown shows
   "off"); the auto-off supervisor early-`continue`s on it so it never touches
   the freed singletons. The dashboard `confirm()`s before sending it.
@@ -1580,6 +1583,13 @@ rest:
   probe still reboots. Each carried reboot without a probe success doubles
   the threshold (cap 32x), so a board moved to a LAN whose gateway ignores
   `:80` backs off instead of looping.
+- **STA down reboot** (2026-12-08): the probe window only judges connected
+  cycles, so a STA that stayed down (radio stopped by `/txpower?wifi=0`, AP
+  gone) was never recovered. Now `policy::DownClock` reboots after
+  `NBP_LIVENESS_STA_DOWN_SECS` (900 s, `POST /liveness?sta_down=`) of unbroken
+  down time, armed or not, not carrying the armed state; any got-IP
+  (`wifi_sta::up_count()`) restarts it. A network still gone at the next boot
+  ends in SoftAP provisioning (no loop). `GET /liveness` `sta_down_s`/`sta_down`.
 - Panic records already survive the reset: `GET /crash` (crash_capture).
   Ask for it before guessing at a `panic` reset reason.
 - **The peer is walked over the air only when the attribute cache is

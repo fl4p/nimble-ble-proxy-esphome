@@ -92,6 +92,7 @@ class Window {
 // the STA is disassociated the native reconnect path owns recovery, and the
 // window keeps what it had (a link that flaps between bad associations
 // still accumulates toward a trigger).
+// An unbroken outage is DownClock's (below).
 class Decider {
  public:
   // `thr` = effective threshold (configured << backoff). `armed` = a probe
@@ -120,6 +121,35 @@ class Decider {
   uint32_t since_reconnect_ = UINT32_MAX;
   uint32_t reconnects_ = 0;
 };
+
+// Unbroken STA outage. The probe window above never sees a STA that is not
+// connected, so a radio stopped at runtime (POST /txpower?wifi=0,
+// 2026-12-08) or an AP that never comes back left the device dark until a
+// power cycle. `up` = associated with an IP and the driver reports an AP;
+// `gen` = wifi_sta::up_count(), so a reconnect between two ticks also
+// restarts the clock. Only continuous down time counts: an AP that flaps
+// back, however briefly, starts it over.
+class DownClock {
+ public:
+  void reset(uint32_t now_s, uint32_t gen) {
+    since_ = now_s;
+    gen_ = gen;
+  }
+  // Seconds the STA has been down without a break, as of now_s.
+  uint32_t tick(bool up, uint32_t gen, uint32_t now_s) {
+    if (up || gen != gen_) since_ = now_s;
+    gen_ = gen;
+    return now_s - since_;
+  }
+
+ private:
+  uint32_t since_ = 0, gen_ = 0;
+};
+
+// limit_s 0 never fires (not reachable through the API, kept total).
+inline bool down_too_long(uint32_t down_s, uint32_t limit_s) {
+  return limit_s != 0 && down_s >= limit_s;
+}
 
 }  // namespace policy
 }  // namespace liveness_wdt

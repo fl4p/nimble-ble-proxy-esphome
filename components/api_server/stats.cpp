@@ -555,10 +555,16 @@ bool g_light_sleep = false;
 // NVS key "cpu_pd".
 bool g_cpu_pd = false;
 
-// Runtime-only: set by handle_txpower_set when wifi=0. Not persisted —
-// a reboot brings WiFi back at the NVS-stored dBm so the device can't
-// be bricked over BLE.
+// Runtime-only: set by handle_txpower_set when wifi=0 (BLE_HTTPD builds
+// only). Not persisted, and a timer reboots NBP_WIFI_OFF_REBOOT_SECS later,
+// so WiFi always comes back at the NVS-stored dBm.
 bool g_wifi_off = false;
+// wifi=0 is accepted only where another control path (BLE transport) exists.
+#define NBP_WIFI_OFF_OK (CONFIG_NBP_BLE_HTTPD && CONFIG_NBP_WIFI)
+#if NBP_WIFI_OFF_OK
+int64_t g_wifi_off_reboot_us = 0;  // esp_timer time of the pending reboot
+esp_timer_handle_t g_wifi_off_timer = nullptr;
+#endif
 
 // Self-reverting WiFi TX boost (tx_boost.h). RAM-only: g_wifi_tx_dbm stays
 // the persisted level, the boost overrides the radio until g_boost_until_us,
@@ -619,6 +625,7 @@ esp_err_t apply_wifi_tx_dbm(int dbm) {
 #endif
 }
 
+#if NBP_WIFI_OFF_OK
 // Stop the WiFi radio entirely. Tears down the STA connection and turns
 // the PHY off — the dashboard becomes unreachable over HTTP, but a BLE
 // client (ble_httpd) keeps working. Idempotent.
@@ -633,6 +640,35 @@ esp_err_t apply_wifi_off() {
   return ESP_OK;
 #endif
 }
+
+// Arm the reboot that ends a wifi=0. Never longer than the liveness STA-down
+// limit while that watchdog is enabled.
+bool arm_wifi_off_reboot() {
+  esp_timer_handle_t &timer = g_wifi_off_timer;
+  if (timer == nullptr) {
+    esp_timer_create_args_t args = {
+        .callback = [](void *) {
+          ESP_LOGW(TAG, "wifi was turned off; rebooting to bring it back");
+          esp_restart();
+        },
+        .arg = nullptr,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "wifi_off",
+        .skip_unhandled_events = false,
+    };
+    if (esp_timer_create(&args, &timer) != ESP_OK) return false;
+  }
+  uint32_t secs = CONFIG_NBP_WIFI_OFF_REBOOT_SECS;
+#if CONFIG_NBP_LIVENESS_WDT
+  const liveness_wdt::State ls = liveness_wdt::get_state();
+  if (ls.enabled && ls.sta_down_limit_s < secs) secs = ls.sta_down_limit_s;
+#endif
+  esp_timer_stop(timer);  // not running: harmless
+  if (esp_timer_start_once(timer, static_cast<uint64_t>(secs) * 1000000) != ESP_OK) return false;
+  g_wifi_off_reboot_us = esp_timer_get_time() + static_cast<int64_t>(secs) * 1000000;
+  return true;
+}
+#endif  // NBP_WIFI_OFF_OK
 
 // esp_timer task. The timer may already have fired for an older boost when a
 // request restarts it, so act only if the CURRENT boost is due; a newer one
@@ -678,9 +714,9 @@ esp_err_t nvs_write_i8(const char *key, int8_t v) {
 }
 
 esp_err_t txpower_get(httpd_req_t *req) {
-  // {"wifi":20,"wifi_cfg":11,"revert_s":900,"ble":-12,"ble_off":false} is
-  // ~68 chars; keep headroom.
-  char buf[96];
+  // {"wifi":20,"wifi_cfg":11,"revert_s":900,"ble":-12,"ble_off":false,
+  // "wifi_off_ok":false,"wifi_off_reboot_s":86400} is ~117 chars.
+  char buf[144];
   size_t n = build_txpower_json(buf, sizeof(buf));
   httpd_resp_set_type(req, "application/json");
   return httpd_resp_send(req, buf, n);
@@ -766,7 +802,7 @@ esp_err_t appinfo_get(httpd_req_t *req) {
 #if CONFIG_NBP_LIVENESS_WDT
 esp_err_t liveness_get(httpd_req_t *req) {
   liveness_wdt::State s = liveness_wdt::get_state();
-  char buf[224];
+  char buf[272];
   char age[16];
   if (s.last_ok_age_s == UINT32_MAX)
     std::strcpy(age, "null");
@@ -776,11 +812,12 @@ esp_err_t liveness_get(httpd_req_t *req) {
   int n = snprintf(buf, sizeof(buf),
                    "{\"enabled\":%s,\"interval\":%u,\"threshold\":%u,"
                    "\"failures\":%u,\"window\":%u,\"reconnects\":%u,\"slow_ms\":%u,"
-                   "\"armed\":%s,\"last_ok_s\":%s}",
+                   "\"armed\":%s,\"last_ok_s\":%s,\"sta_down_s\":%u,\"sta_down\":%u}",
                    s.enabled ? "true" : "false", static_cast<unsigned>(s.interval_s),
                    static_cast<unsigned>(s.threshold), static_cast<unsigned>(s.failures),
                    static_cast<unsigned>(s.window), static_cast<unsigned>(s.reconnects),
-                   static_cast<unsigned>(s.slow_ms), s.armed ? "true" : "false", age);
+                   static_cast<unsigned>(s.slow_ms), s.armed ? "true" : "false", age,
+                   static_cast<unsigned>(s.sta_down_s), static_cast<unsigned>(s.sta_down_limit_s));
   httpd_resp_set_type(req, "application/json");
   return httpd_resp_send(req, buf, n);
 }
@@ -797,11 +834,12 @@ esp_err_t liveness_post(httpd_req_t *req) {
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, "{\"ok\":true,\"test\":true}", 23);
   }
-  int en = -1, intv = -1, thr = -1;
+  int en = -1, intv = -1, thr = -1, sdown = -1;
   if (httpd_query_key_value(query, "enabled", val, sizeof(val)) == ESP_OK) en = atoi(val) ? 1 : 0;
   if (httpd_query_key_value(query, "interval", val, sizeof(val)) == ESP_OK) intv = atoi(val);
   if (httpd_query_key_value(query, "threshold", val, sizeof(val)) == ESP_OK) thr = atoi(val);
-  const char *err = liveness_wdt::set_params(en, intv, thr);
+  if (httpd_query_key_value(query, "sta_down", val, sizeof(val)) == ESP_OK) sdown = atoi(val);
+  const char *err = liveness_wdt::set_params(en, intv, thr, sdown);
   if (err) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, err);
   httpd_resp_set_type(req, "application/json");
   return httpd_resp_send(req, "{\"ok\":true}", 11);
@@ -1601,6 +1639,17 @@ size_t build_txpower_json(char *buf, size_t cap) {
   int wifi = 0, wifi_cfg = 0;
   uint32_t revert_s = 0;
 #endif
+  // wifi_off_ok: wifi=0 would be accepted (another control path exists).
+  // wifi_off_reboot_s: seconds until the reboot that ends a wifi=0 (0 = none).
+  bool wifi_off_ok = false;
+  uint32_t off_reboot_s = 0;
+#if NBP_WIFI_OFF_OK
+  wifi_off_ok = !g_wifi_off;
+#if CONFIG_NBP_BLE
+  wifi_off_ok = wifi_off_ok && !ble_backend::powered_off();
+#endif
+  if (g_wifi_off) off_reboot_s = tx_boost::remaining_s(g_wifi_off_reboot_us, esp_timer_get_time());
+#endif
   // ble_off true ⇒ BLE was fully shut down at runtime (NimBLEDevice::deinit);
   // the dashboard renders the BLE-TX dropdown as "off" and reboot re-enables.
   // "ble" still carries the last configured dBm so the prior value is restored
@@ -1612,9 +1661,10 @@ size_t build_txpower_json(char *buf, size_t cap) {
 #endif
   int n = std::snprintf(buf, cap,
                         "{\"wifi\":%d,\"wifi_cfg\":%d,\"revert_s\":%u,\"ble\":%d,"
-                        "\"ble_off\":%s}",
+                        "\"ble_off\":%s,\"wifi_off_ok\":%s,\"wifi_off_reboot_s\":%u}",
                         wifi, wifi_cfg, static_cast<unsigned>(revert_s),
-                        static_cast<int>(g_ble_tx_dbm), ble_off ? "true" : "false");
+                        static_cast<int>(g_ble_tx_dbm), ble_off ? "true" : "false",
+                        wifi_off_ok ? "true" : "false", static_cast<unsigned>(off_reboot_s));
   if (n < 0) return 0;
   return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : cap - 1;
 }
@@ -1632,15 +1682,30 @@ const char *handle_txpower_set(const char *query) {
     int dbm = std::atoi(val);
     if (dbm == 0) {
       if (has_for) return "for needs wifi 2..21";
-      if (g_txp_mtx != nullptr) xSemaphoreTake(g_txp_mtx, portMAX_DELAY);
-      boost_clear_locked();
-      if (g_txp_mtx != nullptr) xSemaphoreGive(g_txp_mtx);
+#if !NBP_WIFI_OFF_OK
+      // Without the BLE transport, HTTP over WiFi is the only control path:
+      // wifi=0 would leave the device dark (2026-12-08).
+      return "wifi off refused: no BLE control path in this build";
+#else
+#if CONFIG_NBP_BLE
+      if (ble_backend::powered_off()) return "wifi off refused: ble is off";
+#endif
       if (!g_wifi_off) {
-        if (apply_wifi_off() != ESP_OK) return "wifi stop failed";
+        // Arm the way back before the radio goes.
+        if (!arm_wifi_off_reboot()) return "wifi off refused: reboot timer failed";
+        if (g_txp_mtx != nullptr) xSemaphoreTake(g_txp_mtx, portMAX_DELAY);
+        boost_clear_locked();
+        if (g_txp_mtx != nullptr) xSemaphoreGive(g_txp_mtx);
+        if (apply_wifi_off() != ESP_OK) {
+          esp_timer_stop(g_wifi_off_timer);
+          return "wifi stop failed";
+        }
         g_wifi_off = true;
-        ESP_LOGI(TAG, "wifi off (runtime; reboot to re-enable)");
+        ESP_LOGW(TAG, "wifi off (runtime; reboot in %us)",
+                 static_cast<unsigned>(tx_boost::remaining_s(g_wifi_off_reboot_us, esp_timer_get_time())));
         changed = true;
       }
+#endif
     } else if (has_for) {
       // Temporary boost: RAM-only, reverts on its own (tx_boost.h).
       if (dbm < 2 || dbm > 21) return "wifi 0 or 2..21";
@@ -1704,6 +1769,7 @@ const char *handle_txpower_set(const char *query) {
 #if CONFIG_NBP_BLE
   if (httpd_query_key_value(query, "ble", val, sizeof(val)) == ESP_OK) {
     if (std::strcmp(val, "off") == 0) {
+      if (g_wifi_off) return "ble off refused: wifi is off";
       // Full BLE shutdown — deinit the NimBLE stack. Runtime-only and not
       // persisted: a reboot brings BLE back at the stored dBm, so the device
       // can't be locked out of BLE the way it can't be bricked over WiFi-off.

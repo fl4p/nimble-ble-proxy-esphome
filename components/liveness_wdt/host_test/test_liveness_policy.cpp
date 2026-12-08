@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 using namespace liveness_wdt::policy;
 
@@ -176,6 +177,84 @@ int main() {
     for (auto &x : dead) x = {false, 0xFFFF, false};
     int t = run(d, dead, 400, THR << 5, &a);
     check("backed-off threshold fires at cycle 192", t == static_cast<int>((THR << 5) - 1));
+  }
+
+  // STA down clock. Ticks every 2 s like the task; limit 900 s.
+  const uint32_t LIM = 900, TICK = 2;
+  // Run from t0 to t1 with `up(t)` and `gen(t)`; return the first t at which
+  // the limit is reached, or UINT32_MAX.
+  auto first_fire = [&](DownClock &c, uint32_t t0, uint32_t t1, auto up, auto gen,
+                        uint32_t lim) -> uint32_t {
+    for (uint32_t t = t0; t <= t1; t += TICK)
+      if (down_too_long(c.tick(up(t), gen(t), t), lim)) return t;
+    return UINT32_MAX;
+  };
+
+  // (10) Known-bad, 2026-12-08: link up, then the radio is stopped at
+  // t=1000 and never comes back. The probe Decider is fed only connected
+  // cycles, so it never sees one again; the clock fires at 1000 + 900.
+  {
+    DownClock c;
+    c.reset(0, 1);
+    uint32_t t = first_fire(c, 0, 100000, [](uint32_t t) { return t < 1000; },
+                            [](uint32_t) { return 1u; }, LIM);
+    std::printf("  wifi stopped at 1000 s: reboot at %u s\n", t);
+    check("radio stopped at runtime: fires 900 s later (+-1 tick)", t + TICK >= 1900 && t <= 1900);
+  }
+
+  // (11) Never up since the clock started (start-up link lost before the
+  // first tick, AP gone): fires at the limit.
+  {
+    DownClock c;
+    c.reset(500, 0);
+    uint32_t t = first_fire(c, 500, 100000, [](uint32_t) { return false; },
+                            [](uint32_t) { return 0u; }, LIM);
+    check("never up: fires at start + limit", t == 500 + LIM);
+  }
+
+  // (12) Weak AP that flaps: down 600 s, up 10 s, repeat. Never 900 s
+  // unbroken, so never fires (the probe window owns that case).
+  {
+    DownClock c;
+    c.reset(0, 0);
+    uint32_t t = first_fire(c, 0, 86400, [](uint32_t t) { return t % 610 >= 600; },
+                            [](uint32_t t) { return t / 610; }, LIM);
+    check("flapping AP (600 s down / 10 s up): no reboot", t == UINT32_MAX);
+  }
+
+  // (13) Reconnects that last less than a tick: `up` is never seen, but the
+  // got-IP counter moves, which restarts the clock.
+  {
+    DownClock c;
+    c.reset(0, 0);
+    uint32_t t = first_fire(c, 0, 86400, [](uint32_t) { return false; },
+                            [](uint32_t t) { return t / 800; }, LIM);
+    check("sub-tick reconnects every 800 s: no reboot", t == UINT32_MAX);
+    DownClock k;  // known-bad: same outage pattern without the counter fires
+    k.reset(0, 0);
+    t = first_fire(k, 0, 86400, [](uint32_t) { return false; },
+                   [](uint32_t) { return 0u; }, LIM);
+    check("same pattern without the counter: fires (counter is load-bearing)", t == LIM);
+  }
+
+  // (14) Monotonicity / far tail: once over the limit, a longer outage stays
+  // over it, for every limit and out to 30 days.
+  {
+    bool mono = true;
+    for (uint32_t lim : {60u, 900u, 86400u}) {
+      DownClock c;
+      c.reset(0, 0);
+      bool fired = false;
+      for (uint32_t t = 0; t <= 30u * 86400; t += 60) {
+        bool f = down_too_long(c.tick(false, 0, t), lim);
+        if (fired && !f) mono = false;
+        fired = fired || f;
+      }
+      if (!fired) mono = false;
+    }
+    check("down clock: monotone, fires for every limit, holds to 30 days", mono);
+    check("limit 0 never fires", !down_too_long(UINT32_MAX, 0));
+    check("lowering the limit below the elapsed outage fires", down_too_long(1000, 900));
   }
 
   std::printf(g_fail ? "%d FAILED\n" : "ALL PASS\n", g_fail);

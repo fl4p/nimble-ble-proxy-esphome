@@ -152,6 +152,9 @@ Layout (top → bottom):
 
    WiFi TX is auto-disabled when the device reports `wifi:0` (runtime
    off via `?wifi=0`, or the BLE-only build where WiFi is compiled out).
+   The `off` entry is hidden when `/txpower` reports `wifi_off_ok:false`
+   (builds without the BLE transport refuse it, see below) and asks for
+   confirmation otherwise.
    On first connect the page issues one GET per endpoint to preselect
    every control from the live state, then wires `onchange` handlers
    that POST single-field updates. "BLE scan" controls the central-role
@@ -410,7 +413,10 @@ omitted; only the supplied one is updated. Persisted to NVS namespace
 `stats`, keys `wifi_tx` / `ble_tx` (int8). Applied at boot by
 `apply_tx_power_from_nvs()` after both radios are up.
 
-GET returns `{"wifi":N,"ble":M}`.
+GET returns `{"wifi":N,"wifi_cfg":N,"revert_s":S,"ble":M,"ble_off":B,
+"wifi_off_ok":B,"wifi_off_reboot_s":S}`. `wifi_off_ok` says whether
+`wifi=0` would be accepted now; `wifi_off_reboot_s` counts down to the
+reboot that ends a `wifi=0` (0 = none pending).
 
 - WiFi maps to `esp_wifi_set_max_tx_power(dbm × 4)` (chip wants
   0.25 dBm units). Dashboard exposes off / 8 / 11 / 14 / 17 / 20 / 21
@@ -418,18 +424,49 @@ GET returns `{"wifi":N,"ble":M}`.
   doesn't drop the AP association but kills throughput — the device
   becomes reachable-but-unusable.
 
-  `wifi=0` is the **off** sentinel: it calls `esp_wifi_stop()`, marks
-  the radio off for the rest of the boot, and is **not** persisted to
-  NVS — a reboot restores WiFi at the previously stored dBm. This
-  keeps a BLE-only client from being able to brick the device. While
-  off, the GET response reports `wifi:0` and further `?wifi=<n>` POSTs
-  return `"wifi off; reboot to re-enable"`. When `CONFIG_NBP_WIFI` is
-  not set, GET also reports `wifi:0` (compile-time absent).
+  `wifi=0` is the **off** sentinel. It is accepted only in builds with
+  the BLE transport (`CONFIG_NBP_BLE_HTTPD`) while BLE is on; elsewhere
+  it answers 400 `wifi off refused: …`. In a build without that
+  transport every caller is an HTTP client over WiFi, so turning WiFi off
+  would leave no control path: on 2026-12-08 a router took `wifi=0` and
+  stayed dark until a power cycle. When accepted, it first arms a
+  one-shot reboot (`CONFIG_NBP_WIFI_OFF_REBOOT_SECS`, default 600 s,
+  never longer than the liveness `sta_down` limit while that watchdog
+  is enabled; refused if the timer cannot be armed), then calls
+  `esp_wifi_stop()`. Nothing is persisted: the reboot restores WiFi at
+  the stored dBm. While off, GET reports `wifi:0` and the remaining
+  `wifi_off_reboot_s`, further `?wifi=<n>` POSTs return
+  `"wifi off; reboot to re-enable"`, and `ble=off` is refused (and
+  `wifi=0` while BLE is off), so both radios are never off together.
+  When `CONFIG_NBP_WIFI` is not set, GET also reports `wifi:0`
+  (compile-time absent).
 - BLE maps to `esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, lvl)`,
   with `lvl` from a `dbm → ESP_PWR_LVL_*` lookup in 3 dBm steps.
   Dashboard exposes -12/-9/-6/-3/0/3/6/9 dBm.
 
 Defaults if no NVS entry: WiFi 20 dBm, BLE +9 dBm (chip maxes).
+
+### `GET /liveness` &nbsp;·&nbsp; `POST /liveness?enabled=&interval=&threshold=&sta_down=&test=1`
+
+The liveness watchdog (`CONFIG_NBP_LIVENESS_WDT`). GET returns
+`{"enabled","interval","threshold","failures","window","reconnects",
+"slow_ms","armed","last_ok_s","sta_down_s","sta_down"}`. POST sets any
+of `enabled` (0/1), `interval` (5..3600 s), `threshold` (1..60) and
+`sta_down` (60..86400 s), persisted in NVS namespace `livewdt`; `test=1`
+reboots through the watchdog's path.
+
+- **Probe window** (connected STA only): see `CONFIG_NBP_LIVENESS_WDT`.
+  Acts only once `armed`.
+- **STA down**: `sta_down_s` is the current unbroken time the STA has
+  not been connected (disassociated, no IP, or the radio stopped). At
+  `sta_down` (default `CONFIG_NBP_LIVENESS_STA_DOWN_SECS` = 900 s) the
+  device reboots, armed or not. Any reconnect restarts the count, even
+  one shorter than the 2 s tick (wifi_sta's got-IP counter), so a weak
+  AP that keeps coming back never triggers it. `enabled=0` turns it off
+  too. If the network is still gone at the next boot, the STA wait
+  times out (`CONFIG_NBP_AP_FALLBACK_SECS`) and the device sits in SoftAP
+  provisioning, retrying the saved network every 60 s and rebooting back
+  when it answers, so a lasting outage costs one reboot, not a loop.
 
 ### `GET /cpufreq` &nbsp;·&nbsp; `POST /cpufreq?mhz=<80|160|240>&ls=<0|1>`
 
