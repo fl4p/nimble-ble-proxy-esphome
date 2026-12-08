@@ -8,7 +8,6 @@
 
 #include "NimBLEAdvertising.h"
 #include "NimBLECharacteristic.h"
-#include "host/ble_gap.h"    // ble_gap_adv_active for idempotent re-start
 #include "host/ble_gatt.h"   // ble_gatts_find_svc, post-start sanity probe
 #include "host/ble_hs_adv.h" // BLE_HS_ADV_TYPE_COMP_UUIDS128 for adv-fit check
 
@@ -83,20 +82,13 @@ class ServerCb : public NimBLEServerCallbacks {
     ESP_LOGI(TAG, "local central connected, total=%u",
              g_connected_centrals.load(std::memory_order_relaxed));
     // Keep advertising so additional centrals can connect (multiplex).
-    // NimBLE-CPP's start() logs 'Advertising already active' as a WARN
-    // if adv is still running, so pre-check via the host API. Honor the
-    // peripheral-advertising master switch (POST /advitvl?ms=-1 = off).
-    if (g_adv != nullptr && ble_backend::advertising_enabled() &&
-        !ble_gap_adv_active())
-      g_adv->start();
+    // After a disconnect ble_backend's GAP listener restarts it.
+    ble_backend::readvertise();
   }
   void onDisconnect(NimBLEServer *, NimBLEConnInfo &info, int reason) override {
     uint8_t prev = g_connected_centrals.fetch_sub(1, std::memory_order_relaxed);
     ESP_LOGI(TAG, "local central disconnected reason=%d, remaining=%u",
              reason, prev > 0 ? prev - 1 : 0);
-    if (g_adv != nullptr && ble_backend::advertising_enabled() &&
-        !ble_gap_adv_active())
-      g_adv->start();
   }
 };
 ServerCb g_server_cb;
@@ -591,6 +583,7 @@ void start_advertising(const char *base_name) {
     g_adv->setScanResponseData(scan_rsp);
   }
 
+  ble_backend::set_peripheral_ready();
   // Payload is fully prepared above; only begin broadcasting if the
   // peripheral-advertising master switch is on. When off, re-enabling via
   // POST /advitvl?ms=0 resumes this same payload without a clone reconnect.

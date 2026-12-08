@@ -1,5 +1,6 @@
 #include "ble_backend.h"
 
+#include "adv_policy.h"
 #include "connection.h"
 #include "proxy_config.h"
 #include "scanner.h"
@@ -10,6 +11,11 @@
 
 #include <atomic>
 
+// Defined in IDF's ble_gap.c; upstream NimBLE declares it in ble_gap.h, IDF's
+// copy of the header does not.
+extern "C" void ble_gap_conn_foreach_handle(ble_gap_conn_foreach_handle_fn *cb,
+                                            void *arg);
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -19,6 +25,8 @@
 #endif
 
 namespace ble_backend {
+
+bool ota_quiesced();
 
 namespace {
 
@@ -57,25 +65,38 @@ bool adv_allowed() {
          !g_adv_auto_suspend.load(std::memory_order_relaxed);
 }
 
+// A GATT server is started and an advertising payload is set.
+std::atomic<bool> g_periph_ready{false};
+
 // Reconcile the radio to a freshly-computed allowed state. Stop adv when
 // it just became disallowed; (re)start it when it just became allowed.
 // Idempotent: a no-op when the allowed state didn't actually change or
-// the radio already matches. Safe to call before NimBLE init (adv null).
+// the radio already matches. Nothing starts before set_peripheral_ready().
 void apply_adv_state(bool now_allowed, bool was_allowed) {
-  auto *adv = NimBLEDevice::getAdvertising();
-  if (adv == nullptr) return;
   if (!now_allowed) {
+    if (!g_periph_ready.load(std::memory_order_relaxed) || powered_off())
+      return;
+    auto *adv = NimBLEDevice::getAdvertising();
     if (adv->isAdvertising()) adv->stop();
   } else if (!was_allowed) {
     // NimBLE keeps the last advertising payload across stop(), so start()
     // resumes the cloned/dashboard adv without a central reconnect.
-    if (!adv->isAdvertising()) adv->start();
+    readvertise();
   }
+}
+
+int count_conn(uint16_t, void *arg) {
+  ++*static_cast<uint8_t *>(arg);
+  return 0;
 }
 
 struct ble_gap_event_listener g_evt_listener;
 
 int notify_listener_cb(struct ble_gap_event *event, void *arg) {
+  // NimBLE stops a connectable advert when a central connects and only a
+  // server with advertiseOnDisconnect restarts it; do it here for every
+  // build, whoever owns the server.
+  if (event->type == BLE_GAP_EVENT_DISCONNECT) readvertise();
   if (event->type == BLE_GAP_EVENT_NOTIFY_RX) {
     g_notify_rx_total.fetch_add(1, std::memory_order_relaxed);
     g_last_notify_handle.store(event->notify_rx.attr_handle,
@@ -171,6 +192,25 @@ void set_advertising_auto_suspend(bool suspend) {
   bool was_allowed = adv_allowed();
   g_adv_auto_suspend.store(suspend, std::memory_order_relaxed);
   apply_adv_state(adv_allowed(), was_allowed);
+}
+
+void set_peripheral_ready() {
+  g_periph_ready.store(true, std::memory_order_relaxed);
+}
+
+int readvertise() {
+  if (!g_periph_ready.load(std::memory_order_relaxed)) return 0;
+  adv_policy::State st{};
+  st.allowed = adv_allowed();
+  st.ready = true;
+  st.quiesced = ota_quiesced() || powered_off();
+  if (!st.allowed || st.quiesced) return 0;
+  auto *adv = NimBLEDevice::getAdvertising();
+  st.advertising = adv->isAdvertising();
+  ble_gap_conn_foreach_handle(&count_conn, &st.conns);
+  st.max_conns = CONFIG_BT_NIMBLE_MAX_CONNECTIONS;
+  if (!adv_policy::should_start(st)) return 0;
+  return adv->start() ? 1 : -1;
 }
 
 void start() {
@@ -336,6 +376,7 @@ void supervisor_task(void *) {
   int periph_idle = 0;
   bool scan_quiesced = false;
   bool adv_suspended = false;
+  int heal_wait = 0;
 
   for (;;) {
     vTaskDelay(TICK);
@@ -385,6 +426,16 @@ void supervisor_task(void *) {
       adv_suspended = true;
       ESP_LOGI(PTAG, "peripheral idle %ds (WiFi up) → advertising suspended",
                CONFIG_NBP_BLE_AUTO_OFF_IDLE_SECS);
+    }
+
+    // Backstop for the disconnect listener (a failed start, a stop nobody
+    // saw). A failed start is retried after 30 s, not every tick.
+    if (heal_wait > 0) {
+      --heal_wait;
+    } else {
+      const int r = readvertise();
+      if (r > 0) ESP_LOGI(PTAG, "advertising was off → restarted");
+      if (r < 0) heal_wait = 15;
     }
   }
 }

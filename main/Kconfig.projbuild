@@ -645,7 +645,9 @@ config NBP_BLE_AUTO_OFF
             mirror): suspended only when WiFi (STA) is connected AND no
             central is connected to us AND clone is inactive. Kept ON
             whenever WiFi is down, because then BLE is the only path to
-            the dashboard (see NBP_BLE_HTTPD).
+            the dashboard (see NBP_BLE_HTTPD). Only an activated dashboard
+            or a built clone mirror advertises; the supervisor also
+            restarts advertising that stopped (e.g. after a central left).
 
         When both tiers are idle and no links exist, the controller has
         no scan/adv/connection activity and drops to its lowest idle

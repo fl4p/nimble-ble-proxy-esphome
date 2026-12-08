@@ -132,6 +132,19 @@
   (default 30); re-activation is immediate. It does *radio quiesce*, not full
   `NimBLEDevice::deinit()` — deinit would tear down the one-shot clone/ble_httpd
   GATT DB and is deliberately avoided. `wifi_sta::is_connected()` is the WiFi gate.
+- **Advertising after a disconnect is ble_backend's job** (2026-12-08). A
+  central connecting stops NimBLE's connectable advert; NimBLE-CPP 2.x restarts
+  it only with `advertiseOnDisconnect(true)` (default off, used only by Improv).
+  Before, only ble_httpd's and the clone's server callbacks restarted it, and
+  the supervisor acted only on its own suspend/restore edges, never on
+  `isAdvertising()`. The field build (no ble_httpd, clone disabled) had no
+  server at all: Wi-Fi off → supervisor started an empty connectable advert
+  (flags only) → one BlueZ central connected and left → silent for good.
+  Now `ble_backend::readvertise()` runs from ble_backend's GAP listener on
+  every disconnect and from the supervisor tick, and only after an owner
+  called `set_peripheral_ready()` (ble_httpd activated, clone mirror built),
+  so it never advertises an empty payload or starts the GATT server early.
+  Details: `docs/web-ui.md` "Re-advertising".
 - **The dashboard BLE-TX "off" option DOES do the full deinit** the auto-off
   supervisor avoids. The BLE TX-power dropdown has an `off` entry → `POST
   /txpower?ble=off` → `ble_backend::power_off()` → `NimBLEDevice::deinit(true)`

@@ -65,6 +65,19 @@ void set_advertising_enabled(bool on);
 // it tracks live conditions, not user intent.
 void set_advertising_auto_suspend(bool suspend);
 
+// Marks the peripheral payload as set and the GATT server as started
+// (ble_httpd::activate, the clone mirror). Before that nothing advertises:
+// NimBLEAdvertising::start() would start the server itself and lock a
+// partial, one-shot GATT DB.
+void set_peripheral_ready();
+
+// (Re)start advertising when allowed, ready, not quiesced, not already
+// advertising and a connection is free (adv_policy.h). Returns 1 when it
+// started, 0 when nothing was to do, -1 when the start failed. Called on
+// every GAP disconnect (ble_backend's own listener), by the owners'
+// connect callbacks and by the auto-off supervisor each tick.
+int readvertise();
+
 // Full runtime BLE shutdown (the dashboard BLE-TX "off" choice). Tears down
 // the entire NimBLE stack — host + controller — via NimBLEDevice::deinit,
 // reclaiming the stack's heap and ending all BLE airtime. This is heavier and

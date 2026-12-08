@@ -527,6 +527,24 @@ reports the *combined* state, and the supervisor flips the suspend half via
 `set_advertising_auto_suspend()`. The two compose and don't fight: re-enabling
 either half resumes the same payload without a clone reconnect.
 
+**Re-advertising.** NimBLE stops a legacy connectable advert when a central
+connects, and NimBLE-CPP 2.x restarts it on disconnect only for a server with
+`advertiseOnDisconnect(true)` (default off). `ble_backend::readvertise()`
+restarts it: from ble_backend's own GAP listener on every disconnect, from the
+ble_httpd and clone connect callbacks (to stay connectable for a second
+central) and, with `CONFIG_NBP_BLE_AUTO_OFF`, from the supervisor every 2 s as
+a backstop (a failed start is retried after 30 s). It starts only when
+advertising is allowed (user switch on, not auto-suspended), no OTA quiesce or
+power-off is active, the controller is not already advertising, a connection
+is free (`BT_NIMBLE_MAX_CONNECTIONS`), and an owner has called
+`ble_backend::set_peripheral_ready()`: `ble_httpd::activate()` or
+`clone_mirror::start_advertising()`. Before that nothing advertises, because
+`NimBLEAdvertising::start()` would start the GATT server itself and lock the
+one-shot DB without the clone's services. A build with neither an activated
+dashboard nor a built clone mirror therefore does not advertise at all.
+Policy: `components/ble_backend/adv_policy.h`, host test
+`components/ble_backend/host_test/test_adv_policy.cpp` (build line inside).
+
 ### `GET /wifips` &nbsp;·&nbsp; `POST /wifips?li=<0..10>`
 
 Get / set the WiFi STA power-save listen interval (DTIM beacons between
@@ -823,7 +841,8 @@ same envelope on the client side (from the `X-Log-Seq` header) so
 `apiText` returns identical bytes either way.
 
 Once the GATT server is registered, `NimBLEDevice::getAdvertising()`
-gets the service UUID added and starts advertising. A scan
+gets the service UUID added and `ble_backend::readvertise()` starts
+advertising (see "Re-advertising" under `/advitvl`). A scan
 pause/resume guards the registration to dodge a `BLE_HS_EBUSY` from
 NimBLE refusing GATT mutations while the scanner is active. When
 `CONFIG_NBP_CLONE` is also on, `ble_httpd::activate()` is called by

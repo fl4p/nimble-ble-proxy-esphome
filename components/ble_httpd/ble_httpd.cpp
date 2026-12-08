@@ -357,15 +357,12 @@ class ServerCb : public NimBLEServerCallbacks {
  public:
   void onConnect(NimBLEServer *, NimBLEConnInfo &) override {
     ESP_LOGI(TAG, "central connected");
-    // Keep advertising so a dropped client can reconnect cleanly, unless
-    // the peripheral-advertising master switch is off.
-    auto *adv = NimBLEDevice::getAdvertising();
-    if (adv != nullptr && ble_backend::advertising_enabled()) adv->start();
+    // Keep advertising so a dropped client can reconnect cleanly. After a
+    // disconnect ble_backend's GAP listener restarts it.
+    ble_backend::readvertise();
   }
   void onDisconnect(NimBLEServer *, NimBLEConnInfo &, int reason) override {
     ESP_LOGI(TAG, "central disconnected reason=%d", reason);
-    auto *adv = NimBLEDevice::getAdvertising();
-    if (adv != nullptr && ble_backend::advertising_enabled()) adv->start();
   }
 };
 ServerCb g_server_cb;
@@ -433,12 +430,12 @@ void activate() {
   adv->addServiceUUID(NimBLEUUID(SVC_UUID));
   adv->enableScanResponse(true);
   // Configure the payload either way so re-enabling at runtime resumes
-  // cleanly, but only begin broadcasting if the master switch is on.
-  if (ble_backend::advertising_enabled()) {
-    adv->start();
-  } else {
-    ESP_LOGI(TAG, "advertising disabled (POST /advitvl?ms=0 to enable)");
+  // cleanly; readvertise() honours the master switch and auto-suspend.
+  ble_backend::set_peripheral_ready();
+  if (!ble_backend::advertising_enabled()) {
+    ESP_LOGI(TAG, "advertising off (user switch or auto-suspend)");
   }
+  ble_backend::readvertise();
 
   ESP_LOGI(TAG, "ble_httpd activated: svc=%s", SVC_UUID);
 }
