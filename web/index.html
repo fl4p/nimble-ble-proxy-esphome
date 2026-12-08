@@ -329,7 +329,7 @@ table#portmaps button.del:hover{background:#3b0a0a}
     <div class=tgroup>
       <span class=glabel>WiFi</span>
       <label>TX: <select id=wtx>
-        <option value=0>off</option>
+        <option value=0 id=wtxoff>off</option>
         <option value=8>8</option><option value=11>11</option>
         <option value=14>14</option><option value=17>17</option>
         <option value=20>20</option><option value=21>21</option>
@@ -1766,6 +1766,12 @@ async function loadInitialValues() {
     // last configured dBm. Older firmware without ble_off just sets the dBm.
     btx.value = p.ble_off ? 'off' : p.ble;
     wtx.disabled = p.wifi === 0;
+    // Builds without the BLE transport refuse wifi=0 (it would leave no way
+    // back); older firmware lacks the field and still accepts it.
+    const wtxoff = document.getElementById('wtxoff');
+    wtxoff.hidden = wtxoff.disabled = p.wifi_off_ok === false && p.wifi !== 0;
+    if (p.wifi === 0 && p.wifi_off_reboot_s)
+      wtx.title = `WiFi off; the device reboots in ${p.wifi_off_reboot_s} s to bring it back`;
     const f = await apiJson('GET /cpufreq'); cpu.value = f.mhz;
     document.getElementById('ls').checked = !!f.ls;
     document.getElementById('pdcpu').checked = !!f.pdcpu;
@@ -1814,6 +1820,12 @@ function wireControls() {
   };
   document.getElementById('wtx').onchange = e => {
     const v = e.target.value;
+    if (v === '0' && !confirm(
+        'Turn WiFi off?\n\nThe dashboard stays reachable over BLE only. ' +
+        'The device reboots after a few minutes to bring WiFi back.')) {
+      loadInitialValues();
+      return;
+    }
     apiText('POST /txpower?wifi=' + v)
       .then(() => { if (v === '0') e.target.disabled = true; })
       .catch(err => alert(err));

@@ -53,6 +53,7 @@ constexpr int BIT_STA_DISC = BIT3;  // STA disconnect while provisioning
 // BIT_GOT_IP (which latches once at first IP for the boot wait and is
 // never cleared on disconnect). Read via is_connected().
 std::atomic<bool> g_sta_connected{false};
+std::atomic<uint32_t> g_sta_up_count{0};
 
 // True while the SoftAP provisioning page is up. The STA event handler
 // then stops reconnecting on its own; the provisioning loop retries the
@@ -374,6 +375,7 @@ void on_ip_event(void * /*arg*/, esp_event_base_t base, int32_t id,
     auto *evt = static_cast<ip_event_got_ip_t *>(data);
     ESP_LOGI(TAG, "got IP " IPSTR, IP2STR(&evt->ip_info.ip));
     g_sta_connected.store(true, std::memory_order_relaxed);
+    g_sta_up_count.fetch_add(1, std::memory_order_relaxed);
     on_sta_got_ip_event();
     xEventGroupSetBits(g_events, BIT_GOT_IP);
   }
@@ -921,6 +923,8 @@ void start_and_wait_for_ip() {
 bool is_connected() {
   return g_sta_connected.load(std::memory_order_relaxed);
 }
+
+uint32_t up_count() { return g_sta_up_count.load(std::memory_order_relaxed); }
 
 int append_disc_stats_json(char *buf, size_t cap) {
   uint32_t sta, ap, sta_down;

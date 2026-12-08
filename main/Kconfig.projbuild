@@ -82,6 +82,22 @@ config NBP_LIVENESS_THRESHOLD
         reboot — comfortably longer than a normal STA reconnect, so a
         brief AP blip self-heals without rebooting.
 
+config NBP_LIVENESS_STA_DOWN_SECS
+    int "Liveness: reboot after the STA is down this long (seconds)"
+    depends on NBP_LIVENESS_WDT
+    default 900
+    range 60 86400
+    help
+        Reboot when the STA has not been connected (disassociated, no IP,
+        or the radio stopped at runtime) for this long without a break.
+        Any reconnect, however short, restarts the count, so a weak AP
+        that keeps coming back never triggers it. Independent of the
+        probe threshold and of "armed"; POST /liveness?enabled=0 turns it
+        off with the rest. Runtime: POST /liveness?sta_down=N (60..86400).
+        After the reboot, a network that is still gone sends the device to
+        SoftAP provisioning (NBP_AP_FALLBACK), which retries the saved
+        network every 60 s and reboots back once it answers.
+
 config NBP_AP_FALLBACK
     bool "SoftAP fallback + provisioning page when STA can't associate"
     depends on NBP_WIFI
@@ -604,6 +620,19 @@ config NBP_BLE_HTTPD
         is also enabled, NimBLE has a single advertising context — only
         one of them gets advertised at a time. A real coordination
         layer can be added later.
+
+config NBP_WIFI_OFF_REBOOT_SECS
+    int "Reboot this long after POST /txpower?wifi=0 (seconds)"
+    depends on NBP_BLE_HTTPD && NBP_WIFI
+    default 600
+    range 60 86400
+    help
+        wifi=0 stops the WiFi radio until a reboot, and is accepted only in
+        builds with this BLE transport. A one-shot timer reboots the device
+        this long afterwards so WiFi always comes back; it is clamped to
+        NBP_LIVENESS_STA_DOWN_SECS (runtime value) while the liveness
+        watchdog is enabled. GET /txpower reports the remaining seconds as
+        wifi_off_reboot_s.
 
 config NBP_IMPROV
     bool "Improv Wi-Fi over BLE in the provisioning window"

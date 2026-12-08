@@ -11,7 +11,9 @@
 // stops ticking (blocked in lwIP). Session age matters: a client
 // that keeps reconnecting is a symptom of a bad uplink, and its handshakes
 // must not hold off the reboot. Reboots are armed only after a probe target
-// answered once this boot.
+// answered once this boot. Separately, a STA that has not been connected
+// (or whose radio was stopped) for sta_down_limit_s without a break reboots,
+// armed or not.
 
 #pragma once
 
@@ -39,13 +41,15 @@ struct State {
   uint32_t slow_ms;        // a probe slower than this counts as bad
   bool armed;              // a probe target answered this boot; reboots possible
   uint32_t last_ok_age_s;  // seconds since the last reachable cycle (UINT32_MAX if never)
+  uint32_t sta_down_s;     // current unbroken STA outage, s (0 = connected)
+  uint32_t sta_down_limit_s;  // reboot when sta_down_s reaches this
 };
 
 State get_state();
 
 // Update runtime params and persist to NVS. Pass -1 for any field to leave it
 // unchanged. Returns nullptr on success or a static error string.
-const char *set_params(int enabled, int interval_s, int threshold);
+const char *set_params(int enabled, int interval_s, int threshold, int sta_down_s);
 
 // Force the failure counter to the threshold so the next tick reboots — proves
 // the recovery path end-to-end without having to wedge the network.

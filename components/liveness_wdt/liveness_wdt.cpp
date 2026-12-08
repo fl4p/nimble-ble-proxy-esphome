@@ -56,6 +56,9 @@ constexpr uint32_t CLIENT_RX_FRESH_S = 60;
 // handshake looked like fresh traffic, so the watchdog never fired.
 constexpr uint32_t CLIENT_SESSION_MIN_S = 60;
 
+constexpr uint32_t STA_DOWN_MIN_S = 60;
+constexpr uint32_t STA_DOWN_MAX_S = 86400;
+
 int64_t (*g_client_rx_us)(int64_t min_age_us) = nullptr;
 
 // EXTRA_TARGET, parsed once at start(); ip 0 = none.
@@ -82,6 +85,9 @@ std::atomic<bool> g_started{false};
 std::atomic<bool> g_enabled{true};
 std::atomic<uint32_t> g_interval_s{CONFIG_NBP_LIVENESS_INTERVAL_SECS};
 std::atomic<uint32_t> g_threshold{CONFIG_NBP_LIVENESS_THRESHOLD};
+// Reboot after the STA has been down this long without a break (policy::DownClock).
+std::atomic<uint32_t> g_sta_down_limit_s{CONFIG_NBP_LIVENESS_STA_DOWN_SECS};
+std::atomic<uint32_t> g_sta_down_s{0};
 std::atomic<uint32_t> g_failures{0};
 std::atomic<uint32_t> g_last_ok_s{0};
 std::atomic<bool> g_have_ok{false};
@@ -136,6 +142,8 @@ void load_nvs() {
   if (nvs_get_u8(h, "en", &en) == ESP_OK) g_enabled.store(en != 0);
   if (nvs_get_u32(h, "intv", &v) == ESP_OK && v >= 5 && v <= 3600) g_interval_s.store(v);
   if (nvs_get_u32(h, "thr", &v) == ESP_OK && v >= 1 && v <= 60) g_threshold.store(v);
+  if (nvs_get_u32(h, "sdown", &v) == ESP_OK && v >= STA_DOWN_MIN_S && v <= STA_DOWN_MAX_S)
+    g_sta_down_limit_s.store(v);
   nvs_close(h);
 }
 
@@ -145,6 +153,7 @@ void save_nvs() {
   nvs_set_u8(h, "en", g_enabled.load() ? 1 : 0);
   nvs_set_u32(h, "intv", g_interval_s.load());
   nvs_set_u32(h, "thr", g_threshold.load());
+  nvs_set_u32(h, "sdown", g_sta_down_limit_s.load());
   nvs_commit(h);
   nvs_close(h);
 }
@@ -305,18 +314,38 @@ void heartbeat_check(void *) {
   esp_restart();
 }
 
+// Associated with an IP and the driver agrees. Anything else, including a
+// stopped radio or a failed driver query, counts as down.
+bool sta_up() {
+  if (!wifi_sta::is_connected()) return false;
+  wifi_ap_record_t ap{};
+  return esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
+}
+
 [[noreturn]] void task(void *) {
   bool seen_connected = false;
   uint32_t last_probe_s = 0;
+  policy::DownClock down;
+  down.reset(uptime_s(), wifi_sta::up_count());
 
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(TICK_MS));
     g_heartbeat_us.store(esp_timer_get_time());
 
     if (g_force_test.exchange(false)) do_reboot("forced liveness self-test", /*carry=*/g_have_probe_ok);
-    if (!g_enabled.load()) continue;
 
     uint32_t now = uptime_s();
+    // Not gated on seen_connected, grace or armed: a STA that is not
+    // connected is unambiguous, and nothing else brings it back once the
+    // radio was stopped at runtime (2026-12-08).
+    const uint32_t down_s = down.tick(sta_up(), wifi_sta::up_count(), now);
+    g_sta_down_s.store(down_s);
+    if (!g_enabled.load()) continue;
+    if (policy::down_too_long(down_s, g_sta_down_limit_s.load())) {
+      ESP_LOGE(TAG, "STA not connected for %us", static_cast<unsigned>(down_s));
+      do_reboot("STA down past the limit", /*carry=*/false);
+    }
+
     if (now < GRACE_S) continue;
     if (!seen_connected) {
       if (wifi_sta::is_connected()) seen_connected = true;
@@ -330,7 +359,8 @@ void heartbeat_check(void *) {
     // keeps dropping and re-associating — just throws the progress away. So
     // disassociated cycles are recorded for the chart but not judged. The
     // window keeps what it had: a link that flaps between bad associations
-    // still accumulates toward a trigger (liveness_policy.h).
+    // still accumulates toward a trigger (liveness_policy.h). An outage
+    // that never ends is the DownClock's, above.
     if (!wifi_sta::is_connected()) {
       record_sample(false, 0xFFFF);
       continue;
@@ -417,8 +447,9 @@ void start() {
   } else {
     ESP_LOGW(TAG, "heartbeat timer not created; a blocked liveness task goes unnoticed");
   }
-  ESP_LOGI(TAG, "started: interval=%us threshold=%u enabled=%d",
-           (unsigned)g_interval_s.load(), (unsigned)g_threshold.load(), g_enabled.load());
+  ESP_LOGI(TAG, "started: interval=%us threshold=%u sta_down=%us enabled=%d",
+           (unsigned)g_interval_s.load(), (unsigned)g_threshold.load(),
+           (unsigned)g_sta_down_limit_s.load(), g_enabled.load());
 }
 
 State get_state() {
@@ -431,13 +462,19 @@ State get_state() {
   s.window = g_window.load();
   s.reconnects = g_reconnects.load();
   s.slow_ms = policy::SLOW_RTT_MS;
+  s.sta_down_s = g_sta_down_s.load();
+  s.sta_down_limit_s = g_sta_down_limit_s.load();
   s.last_ok_age_s = g_have_ok.load() ? (uptime_s() - g_last_ok_s.load()) : UINT32_MAX;
   return s;
 }
 
-const char *set_params(int enabled, int interval_s, int threshold) {
+const char *set_params(int enabled, int interval_s, int threshold, int sta_down_s) {
   if (interval_s >= 0 && (interval_s < 5 || interval_s > 3600)) return "interval out of range (5..3600)";
   if (threshold >= 0 && (threshold < 1 || threshold > 60)) return "threshold out of range (1..60)";
+  if (sta_down_s >= 0 && (static_cast<uint32_t>(sta_down_s) < STA_DOWN_MIN_S ||
+                          static_cast<uint32_t>(sta_down_s) > STA_DOWN_MAX_S))
+    return "sta_down out of range (60..86400)";
+  if (sta_down_s >= 0) g_sta_down_limit_s.store(static_cast<uint32_t>(sta_down_s));
   if (enabled >= 0) g_enabled.store(enabled != 0);
   if (interval_s >= 0) g_interval_s.store(static_cast<uint32_t>(interval_s));
   if (threshold >= 0) g_threshold.store(static_cast<uint32_t>(threshold));
