@@ -780,7 +780,15 @@ async function connect() {
   const svc    = await server.getPrimaryService(SVC);
   g_reqChar    = await svc.getCharacteristic(REQ);
   g_respChar   = await svc.getCharacteristic(RESP);
-  await g_respChar.startNotifications();
+  // Subscribing needs a paired link: the OS asks for the 6-digit passkey
+  // (GET /dashauth over WiFi) the first time.
+  setStatus('pairing: enter the device passkey if asked…');
+  try {
+    await g_respChar.startNotifications();
+  } catch (e) {
+    throw new Error('pairing failed or cancelled (' + (e.message || e) +
+                    '); the device passkey is shown by GET /dashauth over WiFi');
+  }
   g_respChar.addEventListener('characteristicvaluechanged', onNotify);
 
   setStatus(device.name || 'connected', 'ok');

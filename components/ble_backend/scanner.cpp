@@ -388,6 +388,8 @@ void flush_task(void *) {
   }
 }
 
+std::atomic<bool> g_preempted{false};
+
 class AdvCallbacks : public NimBLEScanCallbacks {
  public:
   void onResult(const NimBLEAdvertisedDevice *dev) override {
@@ -450,6 +452,12 @@ class AdvCallbacks : public NimBLEScanCallbacks {
 
     if (full && g_flush_task) {
       xTaskNotifyGive(g_flush_task);
+    }
+  }
+
+  void onScanEnd(const NimBLEScanResults &, int reason) override {
+    if (reason == BLE_HS_EPREEMPTED) {
+      g_preempted.store(true, std::memory_order_relaxed);
     }
   }
 };
@@ -546,6 +554,12 @@ void resume() {
     return;
   }
   ESP_LOGI(TAG, "scan resumed");
+}
+
+void resume_if_preempted() {
+  if (!g_preempted.exchange(false, std::memory_order_relaxed)) return;
+  ESP_LOGI(TAG, "scan stopped by a resolving-list update; resuming");
+  resume();
 }
 
 void pause() {

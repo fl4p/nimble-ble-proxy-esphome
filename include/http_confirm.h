@@ -10,8 +10,8 @@
 //
 // /nat, /portmap, /bond and /crash, /crash-test predate this and keep their
 // own X-Nat-Confirm / X-Bond-Confirm / X-Crash-Confirm headers. The BLE
-// dashboard transport (ble_httpd) carries no headers and is not gated: a web
-// page reaches it only through a user-picked Web Bluetooth device.
+// dashboard transport (ble_httpd) carries no headers; it needs a central
+// paired by passkey entry instead (components/ble_httpd/dash_auth.h).
 
 #pragma once
 

@@ -65,6 +65,15 @@ void set_advertising_enabled(bool on);
 // it tracks live conditions, not user intent.
 void set_advertising_auto_suspend(bool suspend);
 
+// Keeps the auto-off supervisor from suspending advertising for `secs`
+// seconds (0 ends the hold), so a central can find and pair with the BLE
+// dashboard while WiFi is up. Lifts a running auto-suspend at once. The
+// user master switch still wins. Without CONFIG_NBP_BLE_AUTO_OFF nothing
+// suspends advertising and this only records the deadline.
+void hold_advertising(uint32_t secs);
+// Seconds left of that hold (0 = none).
+uint32_t advertising_hold_left();
+
 // Marks the peripheral payload as set and the GATT server as started
 // (ble_httpd::activate, the clone mirror). Before that nothing advertises:
 // NimBLEAdvertising::start() would start the server itself and lock a

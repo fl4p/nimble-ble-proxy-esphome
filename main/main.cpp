@@ -40,6 +40,7 @@
 
 #if CONFIG_NBP_BLE_HTTPD
 #include "ble_httpd.h"
+#include "dash_auth.h"
 #endif
 
 #if CONFIG_NBP_IMPROV
@@ -420,6 +421,10 @@ extern "C" void app_main() {
   ble_httpd::start();
 #if CONFIG_NBP_NAT_ROUTER
   ble_httpd::set_nat_hooks(&nat_router::enabled, &nat_router::set_enabled_async);
+#endif
+#if CONFIG_NBP_WIFI
+  // GET/POST /dashauth: the dashboard passkey and a pairing window, WiFi only.
+  dash_auth::register_endpoints(ota::handle());
 #endif
 #endif
 

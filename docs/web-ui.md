@@ -20,7 +20,9 @@ falls back to BLE and shows a **Connect** button. The query flag
 `?ble` forces BLE explicitly when the page is hosted by a server that
 happens to answer `/level` with something unrelated.
 
-All endpoints are unauthenticated on the assumption of a trusted LAN.
+All HTTP endpoints are unauthenticated on the assumption of a trusted
+LAN. The BLE transport is not: it serves requests only over a link paired
+with the device passkey (see *Pairing* under *BLE transport*).
 
 The layout is responsive: the page declares
 `<meta name=viewport content="width=device-width,initial-scale=1">`, uses
@@ -77,8 +79,8 @@ on another origin cannot send a custom header without a CORS preflight,
 which httpd never answers, so a drive-by form post or no-cors `fetch()`
 from any page open on the LAN cannot reach these routes. Anyone on the LAN
 can still send the header. The dashboard's `confirmHeaders()` adds them;
-the BLE transport carries no headers and is not gated (a page reaches it
-only through a Web Bluetooth device the user picked). Example:
+the BLE transport carries no headers and needs a paired link instead
+(see *Pairing* under *BLE transport*). Example:
 `curl -X POST -H 'X-NBP-Confirm: yes' 'http://<proxy>/wifips?li=0'`.
 
 The one exception is `POST /wifi` on the SoftAP provisioning server
@@ -784,7 +786,7 @@ auto-bond list are plain NVS/RAM state and stay editable.
 
 `POST` needs the header `X-Bond-Confirm: yes` over HTTP (400 without it),
 the same CSRF guard as `X-Nat-Confirm`; the BLE dashboard transport carries
-no headers and is not gated. It accepts any combination of:
+no headers (it needs a paired link). It accepts any combination of:
 
 | Param | Effect |
 |---|---|
@@ -847,9 +849,9 @@ A NimBLE peripheral service with three characteristics:
 
 | UUID suffix | Property | Direction | Purpose |
 |---|---|---|---|
-| `…0001` | WRITE | client → device | REQUEST: one `<METHOD> <PATH>?<QUERY>` line per write |
-| `…0002` | NOTIFY | device → client | RESPONSE: fragmented body of the matching request |
-| `…0003` | READ | client → device | INFO: `[u8 version][u8 reserved][u16 max_frag_le]` |
+| `…0001` | WRITE (encrypted, authenticated) | client → device | REQUEST: one `<METHOD> <PATH>?<QUERY>` line per write |
+| `…0002` | NOTIFY (CCCD write encrypted; sent only to the requesting, authenticated link) | device → client | RESPONSE: fragmented body of the matching request |
+| `…0003` | READ (open) | client → device | INFO: `[u8 version][u8 reserved][u16 max_frag_le]` |
 
 Base UUID: `6e627062-7072-7879-0001-000000000000` (`'nbpb' 'prxy'` +
 slot bytes).
@@ -890,6 +892,69 @@ instead of running independently — there must be exactly one
 dashboard at boot; a target enabled later (`POST /clone`) then answers
 `reboot_required:true` and the clone starts after the reboot. If the
 enabled target is never reached, the dashboard stays inactive.
+
+### Pairing
+
+REQUEST and RESPONSE need an encrypted link with an authenticated (MITM)
+key. The ATT layer answers an unpaired central "insufficient
+authentication" (REQUEST write) or "insufficient encryption" (RESPONSE
+subscription), which makes the central's OS start pairing. The device
+accepts only LE Secure Connections **passkey entry with the device
+displaying**: it answers a peripheral-role Pairing Request as DisplayOnly
+with MITM, bonding and SC, and the user types the device passkey on the
+central. Refused before NimBLE answers, by terminating the link:
+
+- legacy pairing (no SC bit), OOB, keys under 128 bit;
+- an IO capability that would select Just Works (DisplayOnly,
+  DisplayYesNo, NoInputNoOutput centrals; BlueZ needs an agent with
+  `KeyboardOnly` or `KeyboardDisplay`);
+- a second pairing while one is in progress;
+- any pairing during the backoff: 3 failed attempts are free, then
+  30 s doubling per failure up to 1 h. A successful pairing or a new
+  passkey resets the count. Bonded centrals reconnect by encryption,
+  not pairing, and are never locked out. The count is per device, not per
+  central, so repeated failures by anyone delay every new pairing.
+
+Responses go only to the link that sent the request. A failed attempt
+neither adds nor deletes a bond: a bonded central that pairs again has its
+old keys copied before NimBLE-CPP deletes them, and written back when the
+attempt fails. When the bond store (`CONFIG_BT_NIMBLE_MAX_BONDS`, shared
+with central-side bonds) is full, a dashboard bond is not stored (the link
+still works for that session) instead of evicting another bond; free a
+slot with `POST /bond?del=MAC`. Dashboard bonds show in `GET /bond`
+`bonded`. The device takes the central's IRK, so a central with a private
+address is recognised on reconnect. Any authenticated bond opens the
+dashboard, including one the device made as a central with MITM.
+
+**Passkey.** `GET /dashauth` (WiFi only, never routed over BLE):
+
+```json
+{"passkey":"123456","source":"random","pair_window_s":0,"pairing":false,
+ "fails":0,"lockout_s":0,"ok":1,"failed":0,
+ "refused":{"locked":0,"busy":0,"legacy":0,"iocap":0,"oob":0,"keysize":0},
+ "bond_refused":0,"restored":0}
+```
+
+`source`: `random` (generated on the first boot, the
+`CONFIG_NBP_BLE_HTTPD_PASSKEY=0` default), `kconfig` (a fixed build value)
+or `set`. The passkey is shown over WiFi because anyone who can send
+`X-NBP-Confirm` there can already set it, reboot or reflash the device;
+read it once and keep it for an outage. `POST /dashauth` (`X-NBP-Confirm:
+yes`) takes `passkey=NNNNNN` (exactly 6 digits) or `passkey=random`
+(stored in NVS `blehttpd`; existing bonds stay valid, delete them with
+`/bond?del=`) and `pair=SECS` (0..1800): keep advertising that long while
+WiFi is up, so a central can pair before an outage (with
+`CONFIG_NBP_BLE_AUTO_OFF` the dashboard otherwise advertises only while
+WiFi is down).
+
+**What a user sees.** Web Bluetooth (Chrome/Edge): the page shows
+"pairing: enter the device passkey if asked…" while it subscribes, and
+the OS (macOS, Windows, Android, a Linux desktop's Bluetooth agent) asks
+for the code shown on the device; type the passkey. Once paired the page
+connects without a prompt. Cancelling or a wrong code ends in "pairing
+failed or cancelled". `scripts/ble_dashboard_probe.py --adapter hci0
+--passkey N` pairs from Linux/BlueZ with its own agent; on macOS the
+system dialog asks.
 
 ### Web Bluetooth Connect button
 
@@ -981,7 +1046,7 @@ unreachable.
 | `/stats.json` + `/level` + `/txpower` + `/cpufreq` + `/scan` + `/trace` + `/reboot` handlers | ~3 KB | <200 B |
 | `CONFIG_NBP_DEVICES_PANEL` | ~3 KB | ~12 KB |
 | `CONFIG_NBP_WEB_CONSOLE` | ~2 KB | 64 KB (or 8 KB without NimBLE DEBUG) |
-| `CONFIG_NBP_BLE_HTTPD` (GATT service + dispatcher) | ~5 KB | ~4 KB |
+| `CONFIG_NBP_BLE_HTTPD` (GATT service + dispatcher + passkey pairing) | ~11 KB | ~4.5 KB |
 
 CDN payload (per page load, not on-device): uPlot ≈ 50 KB gzipped + ansi\_up
 ≈ 8 KB gzipped. Both cached aggressively by jsdelivr; no payload cost when

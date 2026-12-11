@@ -602,6 +602,9 @@ config NBP_BLE_HTTPD
     default n
     select BT_NIMBLE_ROLE_PERIPHERAL  if BT_NIMBLE_ENABLED
     select BT_NIMBLE_ROLE_BROADCASTER if BT_NIMBLE_ENABLED
+    select BT_NIMBLE_SECURITY_ENABLE  if BT_NIMBLE_ENABLED
+    select BT_NIMBLE_SM_SC            if BT_NIMBLE_ENABLED
+    select BT_NIMBLE_NVS_PERSIST      if BT_NIMBLE_ENABLED
     help
         Expose a NimBLE peripheral GATT service that carries simple
         request/response messages (HTTP-like). Lets a Web Bluetooth
@@ -622,6 +625,31 @@ config NBP_BLE_HTTPD
         target the dashboard goes live with the mirror (one-shot GATT
         DB); without one it goes live at boot and enabling a target
         later needs a reboot.
+
+        REQUEST and RESPONSE need an encrypted link with an authenticated
+        (MITM) key: the central pairs once with LE Secure Connections
+        passkey entry, typing the device's 6-digit passkey
+        (NBP_BLE_HTTPD_PASSKEY, GET/POST /dashauth over WiFi). Just Works,
+        legacy and OOB pairing are refused on the dashboard, failed
+        attempts back off (3 free, then 30 s doubling up to 1 h), and the
+        bond is kept in NVS. INFO stays readable without pairing.
+        Central-side pairing (NBP_SMP) is unchanged. See CLAUDE.md "BLE
+        dashboard passkey pairing".
+
+config NBP_BLE_HTTPD_PASSKEY
+    int "BLE dashboard passkey default (0 = random per device)"
+    depends on NBP_BLE_HTTPD
+    range 0 999999
+    default 0
+    help
+        Passkey the device "displays" when a central pairs with the BLE
+        dashboard, used until one is set over WiFi with
+        POST /dashauth?passkey=NNNNNN (X-NBP-Confirm: yes; NVS namespace
+        blehttpd). 0 generates a random passkey on the first boot and
+        stores it. GET /dashauth shows it over WiFi; no BLE route reads
+        or sets it. A fixed value here is in the build and anyone with
+        the image or the source knows it. In a build without WiFi
+        (NBP_WIFI=n) nothing can read a random passkey, so set one here.
 
 config NBP_WIFI_OFF_REBOOT_SECS
     int "Reboot this long after POST /txpower?wifi=0 (seconds)"

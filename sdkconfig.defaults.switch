@@ -16,4 +16,6 @@ CONFIG_NBP_SWITCH_GPIO=14
 # or scripts/ble_dashboard_probe.py). Advertises only while Wi-Fi is down
 # (NBP_BLE_AUTO_OFF). Cost measured 2026-12-08 on this build: +5.0 KB flash,
 # +4.1 KB static DRAM (the 4 KiB response buffer), no IRAM.
+# Centrals must pair with the device passkey (random per device, shown by
+# GET /dashauth over WiFi; CLAUDE.md "BLE dashboard passkey pairing").
 CONFIG_NBP_BLE_HTTPD=y

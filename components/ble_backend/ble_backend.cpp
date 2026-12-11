@@ -7,6 +7,7 @@
 
 #include "NimBLEDevice.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "host/ble_gap.h"
 
 #include <atomic>
@@ -96,7 +97,10 @@ int notify_listener_cb(struct ble_gap_event *event, void *arg) {
   // NimBLE stops a connectable advert when a central connects and only a
   // server with advertiseOnDisconnect restarts it; do it here for every
   // build, whoever owns the server.
-  if (event->type == BLE_GAP_EVENT_DISCONNECT) readvertise();
+  if (event->type == BLE_GAP_EVENT_DISCONNECT) {
+    scanner::resume_if_preempted();
+    readvertise();
+  }
   if (event->type == BLE_GAP_EVENT_NOTIFY_RX) {
     g_notify_rx_total.fetch_add(1, std::memory_order_relaxed);
     g_last_notify_handle.store(event->notify_rx.attr_handle,
@@ -192,6 +196,26 @@ void set_advertising_auto_suspend(bool suspend) {
   bool was_allowed = adv_allowed();
   g_adv_auto_suspend.store(suspend, std::memory_order_relaxed);
   apply_adv_state(adv_allowed(), was_allowed);
+}
+
+namespace {
+std::atomic<int64_t> g_adv_hold_until_us{0};
+}  // namespace
+
+void hold_advertising(uint32_t secs) {
+  g_adv_hold_until_us.store(
+      secs ? esp_timer_get_time() + static_cast<int64_t>(secs) * 1000000 : 0,
+      std::memory_order_relaxed);
+  if (secs) {
+    set_advertising_auto_suspend(false);
+    readvertise();
+  }
+}
+
+uint32_t advertising_hold_left() {
+  int64_t left = g_adv_hold_until_us.load(std::memory_order_relaxed) -
+                 esp_timer_get_time();
+  return left > 0 ? static_cast<uint32_t>((left + 999999) / 1000000) : 0;
 }
 
 void set_peripheral_ready() {
@@ -397,8 +421,8 @@ void supervisor_task(void *) {
     // Peripheral advertising: needed whenever WiFi is down (BLE is then
     // the only path to the dashboard), or a central is attached, or clone
     // is broadcasting its mirror.
-    const bool peripheral_needed =
-        !wifi || peripheral_central_connected() || clone;
+    const bool peripheral_needed = !wifi || peripheral_central_connected() ||
+                                   clone || advertising_hold_left() > 0;
 
     if (central_needed) {
       central_idle = 0;

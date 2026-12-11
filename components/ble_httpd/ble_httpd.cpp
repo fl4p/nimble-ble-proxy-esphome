@@ -9,9 +9,11 @@
 #include "NimBLEService.h"
 #include "NimBLEUUID.h"
 #include "ble_backend.h"
+#include "dash_auth.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "host/ble_gap.h"
 #include "scanner.h"
 #include "stats.h"
 
@@ -56,9 +58,18 @@ const char *(*g_nat_set)(bool) = nullptr;
 constexpr size_t RESP_BUF_BYTES = 4096;
 char g_resp_buf[RESP_BUF_BYTES];
 
-void send_response(uint8_t reqId, const char *payload, size_t len,
-                   bool is_error) {
+// Notifies only `conn`, the link that sent the request, and only once it
+// is encrypted with an authenticated key (the ATT layer already refuses the
+// REQUEST write otherwise; this keeps responses off every other link).
+void send_response(uint16_t conn, uint8_t reqId, const char *payload,
+                   size_t len, bool is_error) {
   if (g_resp_chr == nullptr) return;
+  ble_gap_conn_desc d;
+  if (ble_gap_conn_find(conn, &d) != 0 || !d.sec_state.encrypted ||
+      !d.sec_state.authenticated) {
+    ESP_LOGW(TAG, "response for unauthenticated conn %u dropped", conn);
+    return;
+  }
 
   // Fragment into MTU-3 chunks; subtract 2 more for our header.
   // NimBLE-CPP's getMTU reports the current per-conn negotiated MTU;
@@ -76,7 +87,6 @@ void send_response(uint8_t reqId, const char *payload, size_t len,
     frame[0] = (last ? FRAME_FIN : 0) | (is_error ? FRAME_ERR : 0);
     frame[1] = reqId;
     std::memcpy(frame + 2, payload + off, take);
-    g_resp_chr->setValue(frame, take + 2);
 
     // Retry on transient failure: NimBLE drops notify() silently when
     // the outbound MBuf pool is empty, which the client sees as a
@@ -84,7 +94,7 @@ void send_response(uint8_t reqId, const char *payload, size_t len,
     // lets the host task recycle MBufs.
     bool ok = false;
     for (int attempt = 0; attempt < 6 && !ok; ++attempt) {
-      ok = g_resp_chr->notify();
+      ok = g_resp_chr->notify(frame, take + 2, conn);
       if (!ok) vTaskDelay(pdMS_TO_TICKS(10));
     }
     if (!ok) {
@@ -313,7 +323,8 @@ size_t dispatch(const char *method, char *path, char *out, size_t cap) {
 
 class ReqCb : public NimBLECharacteristicCallbacks {
  public:
-  void onWrite(NimBLECharacteristic *chr, NimBLEConnInfo &) override {
+  void onWrite(NimBLECharacteristic *chr, NimBLEConnInfo &info) override {
+    const uint16_t conn = info.getConnHandle();
     auto val = chr->getValue();
     const uint8_t *bytes = val.data();
     size_t n = val.size();
@@ -326,7 +337,7 @@ class ReqCb : public NimBLECharacteristicCallbacks {
     uint8_t reqId = bytes[1];
     if (!(flags & FRAME_FIN)) {
       ESP_LOGW(TAG, "multi-fragment request not yet supported");
-      send_response(reqId, "fragmented requests unsupported", 31, true);
+      send_response(conn, reqId, "fragmented requests unsupported", 31, true);
       return;
     }
 
@@ -339,7 +350,7 @@ class ReqCb : public NimBLECharacteristicCallbacks {
 
     char *space = std::strchr(line, ' ');
     if (space == nullptr) {
-      send_response(reqId, "bad request", 11, true);
+      send_response(conn, reqId, "bad request", 11, true);
       return;
     }
     *space = '\0';
@@ -348,7 +359,7 @@ class ReqCb : public NimBLECharacteristicCallbacks {
 
     size_t out_len = dispatch(method, path, g_resp_buf, sizeof(g_resp_buf));
     if (out_len > sizeof(g_resp_buf)) out_len = sizeof(g_resp_buf);
-    send_response(reqId, g_resp_buf, out_len, false);
+    send_response(conn, reqId, g_resp_buf, out_len, false);
   }
 };
 ReqCb g_req_cb;
@@ -364,6 +375,15 @@ class ServerCb : public NimBLEServerCallbacks {
   void onDisconnect(NimBLEServer *, NimBLEConnInfo &, int reason) override {
     ESP_LOGI(TAG, "central disconnected reason=%d", reason);
   }
+  // Only reached while these callbacks are the server's (the clone mirror
+  // installs its own later); NimBLE-CPP takes the passkey from
+  // NimBLEDevice::setSecurityPasskey first (dash_auth.cpp).
+  uint32_t onPassKeyDisplay() override { return dash_auth::passkey(); }
+  // Numeric comparison is never selected for a DisplayOnly responder; the
+  // NimBLE-CPP default would accept it.
+  void onConfirmPassKey(NimBLEConnInfo &info, uint32_t) override {
+    NimBLEDevice::injectConfirmPasskey(info, false);
+  }
 };
 ServerCb g_server_cb;
 
@@ -377,6 +397,8 @@ void set_nat_hooks(bool (*get)(), const char *(*set)(bool)) {
 void start() {
   if (g_started.exchange(true)) return;
 
+  dash_auth::start();
+
   g_server = NimBLEDevice::createServer();
   g_server->setCallbacks(&g_server_cb, /*deleteCallbacks=*/false);
 
@@ -386,12 +408,25 @@ void start() {
     return;
   }
 
+  // REQUEST and RESPONSE need an encrypted link with an authenticated
+  // key (dash_auth.h). The ATT layer answers "insufficient authentication"
+  // (REQUEST write) or "insufficient encryption" (RESPONSE CCCD write)
+  // before that, which makes the central's OS pair. INFO stays open.
   NimBLECharacteristic *req_chr = svc->createCharacteristic(
-      NimBLEUUID(REQ_UUID), NIMBLE_PROPERTY::WRITE);
+      NimBLEUUID(REQ_UUID), NIMBLE_PROPERTY::WRITE |
+                                NIMBLE_PROPERTY::WRITE_ENC |
+                                NIMBLE_PROPERTY::WRITE_AUTHEN);
   req_chr->setCallbacks(&g_req_cb);
 
+  // READ_* on a notify-only characteristic: NimBLE-CPP sends a
+  // notification only to subscribers on an encrypted link. The value has
+  // no READ property, so it stays unreadable. NimBLE-CPP's 16-bit property
+  // mask cannot carry NOTIFY_INDICATE_AUTHEN (0x10000); send_response()
+  // checks authentication itself.
   g_resp_chr = svc->createCharacteristic(
-      NimBLEUUID(RESP_UUID), NIMBLE_PROPERTY::NOTIFY);
+      NimBLEUUID(RESP_UUID),
+      NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ_ENC |
+          NIMBLE_PROPERTY::READ_AUTHEN | BLE_GATT_CHR_F_NOTIFY_INDICATE_ENC);
 
   NimBLECharacteristic *info_chr = svc->createCharacteristic(
       NimBLEUUID(INFO_UUID), NIMBLE_PROPERTY::READ);

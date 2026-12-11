@@ -26,6 +26,12 @@ void start();
 // procedure ends so the scanner doesn't stay dead between connects.
 void resume();
 
+// Restart the scan if the host stopped it to update the controller's
+// resolving list (ble_hs_pvcy_add_entry -> ble_gap_preempt, which restarts
+// nothing): a bonded central's IRK, stored at its disconnect. Called from
+// ble_backend's GAP listener on every disconnect.
+void resume_if_preempted();
+
 // Stop scanning entirely (for diagnostic traces). Adv callbacks stop
 // firing and `onConnect`/`onDisconnect` will not auto-resume. Pair
 // with resume() to come back online.

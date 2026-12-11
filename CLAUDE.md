@@ -152,7 +152,9 @@
   objects unmeasured. With clone compiled in, `main` activates the dashboard at
   boot only when no clone target is enabled; with an enabled target it waits
   for the mirror (one-shot GATT DB), so an unreachable target leaves the
-  dashboard off. The BLE transport has no auth and no `X-NBP-Confirm`.
+  dashboard off. The BLE transport has no `X-NBP-Confirm`; it needs a
+  central paired with the device passkey (see "BLE dashboard passkey
+  pairing").
 - **The dashboard BLE-TX "off" option DOES do the full deinit** the auto-off
   supervisor avoids. The BLE TX-power dropdown has an `off` entry → `POST
   /txpower?ble=off` → `ble_backend::power_off()` → `NimBLEDevice::deinit(true)`
@@ -710,7 +712,8 @@
   Under the ~2 KB threshold, so not Kconfig-gated beyond `NBP_SMP`.
 - **`POST /bond` needs `X-Bond-Confirm: yes`** over HTTP (same CSRF guard as
   `X-Nat-Confirm`); the dashboard and `scripts/test_settings.py` send it. The
-  BLE dashboard transport carries no headers and is not gated.
+  BLE dashboard transport carries no headers; it needs a passkey-paired
+  central instead.
 - `NimBLEDevice::isBonded()/deleteBond()` match on the **full NimBLEAddress
   including type**, but HA only hands us 48 bits (and the adv address type
   isn't necessarily the identity type in the store). `find_bond()` enumerates
@@ -740,6 +743,97 @@
   longer exists. The worker re-checks with `job_link_live()` after the send
   and emits a corrective `connected=false`. A duplicate disconnect is
   harmless; a phantom connection is not.
+
+## BLE dashboard passkey pairing (`components/ble_httpd/dash_auth*`, 2026-12-11)
+
+- **What is protected.** REQUEST is `WRITE|WRITE_ENC|WRITE_AUTHEN`;
+  RESPONSE is `NOTIFY|READ_ENC|READ_AUTHEN|NOTIFY_INDICATE_ENC` (CCCD write
+  needs encryption; NimBLE-CPP's 16-bit property mask cannot carry
+  `NOTIFY_INDICATE_AUTHEN` 0x10000), and `send_response()` notifies only the
+  requesting conn and only if it is encrypted + authenticated. Before this,
+  every response was notified to every subscriber. INFO stays open. Any
+  BLE route still answers only once the request write passed the ATT check.
+- **Method: SC passkey entry, device displays.** The device answers a
+  peripheral-role Pairing Request as DisplayOnly + MITM + bond + SC,
+  their_key_dist ENC|ID (the central's IRK, so an RPA central is
+  recognised). A static passkey from `NimBLEDevice::setSecurityPasskey()`
+  (NimBLE-CPP's server takes it before the callbacks, so the clone mirror
+  installing its own server callbacks later does not matter).
+- **Central role unchanged.** IO capability is global in NimBLE, and a
+  global DisplayOnly would turn central-side pairing with a DisplayOnly
+  peer (Victron, BMS with a static PIN) into Just Works. So `ble_hs_cfg`
+  stays as `ble_backend` sets it (KEYBOARD_ONLY, NBP_SMP) and
+  `dash_sm_hook.c` swaps the SM fields only while NimBLE answers a
+  peripheral Pairing Request: `-Wl,--wrap=ble_sm_create_chan` puts a hook
+  in front of every SM channel's rx (NimBLE fills the Pairing Response from
+  `ble_hs_cfg` synchronously inside that rx call on the host task;
+  `ble_sm_pair_req_rx`), restored right after. `--wrap` of
+  `ble_gap_security_initiate`/`ble_gap_pair_initiate` takes the same
+  recursive mutex, so a central pairing started by another task (ble_bond
+  worker, clone) never reads the swapped values. Peer Security Requests on
+  central links are handled on the host task outside the window.
+  `check_sm_wrap.py` fails the build unless the map shows `ble_hs_conn.c`
+  and `NimBLEDevice.cpp` reaching the wrappers and nobody else calling the
+  real functions. Without the hook a dashboard central could not pair (the
+  device would answer KeyboardOnly). Uses NimBLE's private
+  `ble_l2cap_priv.h` (`struct ble_l2cap_chan`): re-check on an IDF bump.
+- **Refused before NimBLE answers** (link terminated, `BLE_ERR_AUTH_FAIL`):
+  legacy, OOB, key < 16, an initiator IO cap that gives Just Works (only
+  KeyboardOnly/KeyboardDisplay give passkey entry vs DisplayOnly), a second
+  pairing while one runs (stale after 40 s), any pairing during the backoff
+  (3 free failures, then 30 s doubling to 1 h; reset by success or a new
+  passkey). Just Works never starts, so no unauthenticated bond is stored.
+  Policy in `dash_auth_policy.h`, host test
+  `components/ble_httpd/host_test/test_dash_auth_policy.cpp` (build line
+  inside; checks the method table against the spec for all 256 IO caps).
+- **Bond store** (`BT_NIMBLE_MAX_BONDS` 4, shared with central bonds):
+  `NimBLEDeviceCallbacks::onStoreStatus` refuses (no eviction) an overflow
+  for a peer on a peripheral link and for CCCDs; central-side overflow keeps
+  NimBLE's round robin. Failed attempts never persist keys (NimBLE writes
+  only on success). Repeat pairing: NimBLE-CPP's server deletes a bonded
+  peer's keys on its Pairing Request, before authentication; the gate copies
+  them first (`ble_store_read_our/peer_sec`) and writes them back when the
+  attempt fails or the link drops, so a spoofed bonded address cannot
+  delete the bond (a reboot inside that window loses it).
+- **Scan preemption.** Storing a central's IRK adds it to the controller's
+  resolving list (`ble_hs_pvcy_add_entry` -> `ble_gap_preempt`), deferred to
+  that central's disconnect by `DEFER_CONN_EVENTS`. The preempt stops the
+  scan and restarts nothing; `scanner::resume_if_preempted()` (DISC_COMPLETE
+  reason `BLE_HS_EPREEMPTED`) runs from ble_backend's disconnect listener and
+  after a pairing's ENC_CHANGE.
+- **Passkey.** NVS `blehttpd/pk` (+`pks` source), else
+  `CONFIG_NBP_BLE_HTTPD_PASSKEY`; 0 (default) = random on first boot,
+  stored. `GET /dashauth` (WiFi only) shows it plus counters; `POST
+  /dashauth?passkey=NNNNNN|random&pair=SECS` with `X-NBP-Confirm`. Shown
+  over WiFi on purpose: whoever can send `X-NBP-Confirm` can set it anyway.
+  `pair=` holds advertising up to 1800 s (`ble_backend::hold_advertising`)
+  so a central can pair while WiFi is up (the field build advertises only
+  while WiFi is down). Never routed over BLE. Changing it keeps bonds.
+- **Improv** is unaffected: it runs in the provisioning window before
+  `ble_httpd::start()` arms the gate, with NimBLE-CPP's default SM config,
+  and Improv clients do not pair. **Clone mirror** consumers that pair now
+  go through the same gate (before: NoIO centrals could Just-Works-bond).
+- **Limits.** A static passkey with SC passkey entry leaks about one bit
+  per failed attempt to an active attacker; the backoff makes ~20 attempts
+  take hours, and `passkey=random` resets it. Responses to an encrypted but
+  unauthenticated link (an old Just Works bond) are dropped; such a central
+  re-pairs. The backoff is global (no per-address count, addresses are
+  free to spoof), so a stranger can keep new pairings locked out for up to
+  1 h at a time; bonded centrals are not affected. The gate checks the link,
+  not how a bond was made: a peer bonded with MITM in the central role (a
+  proxied peer with passkey/numeric compare) or an authenticated bond from
+  before this change also opens the dashboard. The outcome is decided at
+  ENC_CHANGE (PAIRING_COMPLETE reports 0 for a Pairing Failed with reason 0,
+  and an SMP timeout raises only ENC_CHANGE) from the link's
+  encrypted+authenticated state. RPA records (`PEER_ADDR`) count as bond
+  objects in the overflow policy.
+- **Pair from havan:** `scripts/ble_dashboard_probe.py --adapter hci0
+  --passkey N /nat` (own BlueZ agent, KeyboardOnly).
+- **Cost** (field build psram+switch, IDF 6.0.3, `idf.py size` vs 288f084):
+  image +6.2 KB (1495631 -> 1501827 B), DIRAM +432 B (.bss +416, .data
+  +16), IRAM 0. Two more httpd handlers (`/dashauth`).
+- **Not tested on hardware yet** (2026-12-11): all of it. Host test and
+  build only.
 
 ## WebSocket bridge (NBP_WS_PROXY)
 
@@ -790,7 +884,8 @@
   preflight and httpd answers no `OPTIONS`. Not authentication.
 - Callers that send it: `web/index.html` `confirmHeaders()` (every POST),
   `scripts/test_settings.py` `http()`, `scripts/ant-probe/capture_*.py`. The
-  BLE transport (`ble_httpd`) carries no headers and is not gated.
+  BLE transport (`ble_httpd`) carries no headers; it needs a central paired
+  with the device passkey (next section but one).
 - **Left unguarded:** `POST /wifi` on the SoftAP provisioning httpd (open AP,
   plain HTML form for JS-less captive-portal views; anyone on that AP owns
   the device anyway) and the test-only raw-socket `/bench`
