@@ -244,8 +244,13 @@ async def run(args) -> int:
             await bluez_pair(args.adapter, device.address, None, True)
             if args.unpair_only:
                 return 0
-            device = await find_device(args.name, args.scan, args.adapter,
-                                       device.address)
+            # A full LE scan recreates the BlueZ device as LE; returning on
+            # the first hit left it paging over BR/EDR ("Page Timeout").
+            kw = {"adapter": args.adapter} if args.adapter else {}
+            addr = device.address
+            device = next((d for d in await BleakScanner.discover(
+                timeout=max(args.scan, 8.0), **kw)
+                if d.address.upper() == addr.upper()), None)
             if device is None:
                 return 1
         if args.passkey is not None:
